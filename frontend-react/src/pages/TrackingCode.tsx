@@ -41,15 +41,22 @@ export default function TrackingCodePage() {
         setTimeout(() => setCopiedId(null), 2000)
     }
 
+    const graphqlEndpoint =
+        import.meta.env.VITE_GRAPHQL_URI ||
+        (import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/graphql` : 'http://localhost:4040/graphql')
+    const apiBaseUrl = (
+        import.meta.env.VITE_API_URL || graphqlEndpoint.replace(/\/graphql\/?$/, '')
+    ).replace(/\/$/, '')
+
     const trackingCode = currentSite ? `<!-- Visitor Intel Tracking Code -->
 <script>
   (function() {
     var script = document.createElement('script');
-    script.src = '${window.location.origin}/tracker.js';
+    script.src = '${apiBaseUrl}/tracker.js';
     script.async = true;
     script.setAttribute('data-site-id', '${currentSite.siteId}');
     script.setAttribute('data-api-key', '${currentSite.apiKey}');
-    script.setAttribute('data-graphql-endpoint', '${import.meta.env.VITE_GRAPHQL_URI || (import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL + '/graphql' : 'http://localhost:4040/graphql')}');
+    script.setAttribute('data-graphql-endpoint', '${graphqlEndpoint}');
     document.head.appendChild(script);
   })();
 </script>
@@ -60,11 +67,11 @@ export default function TrackingCodePage() {
 export default function App() {
   useEffect(() => {
     const script = document.createElement('script');
-    script.src = '${window.location.origin}/tracker.js';
+    script.src = '${apiBaseUrl}/tracker.js';
     script.async = true;
     script.setAttribute('data-site-id', '${currentSite.siteId}');
     script.setAttribute('data-api-key', '${currentSite.apiKey}');
-    script.setAttribute('data-graphql-endpoint', '${import.meta.env.VITE_GRAPHQL_URI || (import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL + '/graphql' : 'http://localhost:4040/graphql')}');
+    script.setAttribute('data-graphql-endpoint', '${graphqlEndpoint}');
     document.head.appendChild(script);
 
     return () => {
@@ -84,11 +91,11 @@ export default function RootLayout({ children }) {
   return (
     <>
       <Script
-        src="${window.location.origin}/tracker.js"
+        src="${apiBaseUrl}/tracker.js"
         strategy="afterInteractive"
         data-site-id="${currentSite.siteId}"
         data-api-key="${currentSite.apiKey}"
-        data-graphql-endpoint="${import.meta.env.VITE_GRAPHQL_URI || (import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL + '/graphql' : 'http://localhost:4040/graphql')}"
+        data-graphql-endpoint="${graphqlEndpoint}"
       />
       {children}
     </>

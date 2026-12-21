@@ -1,0 +1,53 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: visitor-mongo
+    restart: unless-stopped
+    command: mongod --wiredTigerCacheSizeGB 0.25
+    mem_limit: 320m
+    volumes:
+      - visitor-mongo-data:/data/db
+    networks:
+      - visitor-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: visitor-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+    mem_limit: 160m
+    volumes:
+      - visitor-redis-data:/data
+    networks:
+      - visitor-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: visitor-backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      PORT: 4040
+      MONGODB_URI: mongodb://mongo:27017/visitor-intelligence
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    ports:
+      - "4040:4040"
+    depends_on:
+      - mongo
+      - redis
+    mem_limit: 768m
+    shm_size: "256mb"
+    networks:
+      - visitor-net
+
+volumes:
+  visitor-mongo-data:
+  visitor-redis-data:
+
+networks:
+  visitor-net:
+    driver: bridge

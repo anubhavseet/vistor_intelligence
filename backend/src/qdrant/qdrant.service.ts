@@ -37,6 +37,14 @@ export class QdrantService implements OnModuleInit {
                 });
                 this.logger.log(`Collection ${this.collectionName} created.`);
             }
+
+            // Qdrant Cloud strict mode requires payload indexes on filtered fields
+            for (const field of ['siteId', 'url', 'crawlJobId']) {
+                await this.client.createPayloadIndex(this.collectionName, {
+                    field_name: field,
+                    field_schema: 'keyword',
+                });
+            }
         } catch (error) {
             this.logger.error('Error ensuring Qdrant collection', error);
         }

@@ -1,4 +1,4 @@
-import { Resolver, Subscription, Mutation, Query, Args, Context } from '@nestjs/graphql';
+import { Resolver, Subscription, Mutation, Query, Args, Context, Int } from '@nestjs/graphql';
 import { Inject, Logger } from '@nestjs/common';
 import { PubSub } from 'graphql-subscriptions';
 import { SessionManagerService } from './session-manager.service';
@@ -295,6 +295,14 @@ export class WebSocketTrackingResolver {
     async getActiveInjections(@Args('sessionId') sessionId: string): Promise<string> {
         const injections = await this.sessionManager.getActiveInjections(sessionId);
         return JSON.stringify(injections);
+    }
+
+    /**
+     * Query: Get live visitor count for a site from active Redis sessions.
+     */
+    @Query(() => Int)
+    async getLiveVisitorCount(@Args('siteId') siteId: string): Promise<number> {
+        return this.sessionManager.getLiveVisitorCount(siteId);
     }
 
     /**

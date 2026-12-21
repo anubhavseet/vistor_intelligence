@@ -1206,12 +1206,17 @@
 
             const payload = this.intentPayloads[intentKey];
             const uniqueId = `vi_local_${intentKey}_${Date.now()}`;
+            const targetSelector = payload.targetSelector || 'body';
+            const injectionPosition =
+                targetSelector.trim().toLowerCase() === 'body' && (!payload.injectionPosition || payload.injectionPosition === 'afterend')
+                    ? 'beforeend'
+                    : (payload.injectionPosition || 'afterend');
 
             console.log(`[Tracker] ⚡ Local intent detected: ${intentKey} — injecting from prefetched payload`);
 
             this.handleUIInjection({
-                injection_target_selector: payload.targetSelector || 'body',
-                injection_position: payload.injectionPosition || 'afterend',
+                injection_target_selector: targetSelector,
+                injection_position: injectionPosition,
                 html_payload: payload.html || '',
                 scoped_css: payload.css || '',
                 javascript_payload: payload.js || '',
@@ -2264,7 +2269,7 @@
         const allScripts = document.querySelectorAll('script[data-site-id]');
         for (let i = 0; i < allScripts.length; i++) {
             const s = allScripts[i];
-            if (s.src && s.src.indexOf('socketTracker') !== -1) {
+            if (s.src && (s.src.indexOf('socketTracker') !== -1 || s.src.indexOf('tracker.js') !== -1)) {
                 script = s;
                 break;
             }
