@@ -29,6 +29,9 @@ export class Site {
   @Prop({ default: true })
   isActive: boolean;
 
+  @Prop({ default: false })
+  isDeleted?: boolean;
+
   @Prop({
     type: {
       enableTracking: Boolean,

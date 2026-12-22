@@ -4,6 +4,7 @@ import { UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { IntentPromptsService } from './intent-prompts.service';
 import { IntentService } from './intent.service';
+import { SitesService } from '../sites/sites.service';
 import { IntentPrompt, IntentPreview, IntentPagePreview, IntentPayloadPublic, IntentSelectorEntry } from './dto/intent-prompt.object';
 import { CreateIntentPromptInput, UpdateIntentPromptInput } from './dto/intent-prompt.input';
 
@@ -12,6 +13,7 @@ export class IntentPromptsResolver {
     constructor(
         private readonly intentPromptsService: IntentPromptsService,
         private readonly intentService: IntentService,
+        private readonly sitesService: SitesService,
     ) { }
 
     // ─── AUTHENTICATED QUERIES (admin dashboard) ──────────────────────────────
@@ -90,6 +92,14 @@ export class IntentPromptsResolver {
      */
     @Query(() => [IntentPayloadPublic])
     async getIntentPayloads(@Args('siteId') siteId: string): Promise<IntentPayloadPublic[]> {
+        try {
+            const site = await this.sitesService.getSiteBySiteId(siteId);
+            if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false || site.settings?.isUiInjectionEnabled === false) {
+                return [];
+            }
+        } catch (e) {
+            return [];
+        }
         return this.intentPromptsService.getAllActivePayloads(siteId);
     }
 
@@ -101,6 +111,14 @@ export class IntentPromptsResolver {
      */
     @Query(() => [IntentSelectorEntry])
     async getIntentSelectors(@Args('siteId') siteId: string): Promise<IntentSelectorEntry[]> {
+        try {
+            const site = await this.sitesService.getSiteBySiteId(siteId);
+            if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false || site.settings?.enableBehaviorTracking === false) {
+                return [];
+            }
+        } catch (e) {
+            return [];
+        }
         return this.intentService.getIntentSelectorEntries(siteId);
     }
 }

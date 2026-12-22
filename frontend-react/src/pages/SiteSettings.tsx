@@ -65,15 +65,15 @@ export default function SiteSettingsPage() {
             setDomain(site.domain || '')
             setAllowedDomains(site.allowedDomains || [])
             setIsActive(site.isActive)
-            setEnableTracking(site.settings.enableTracking)
-            setEnableGeoLocation(site.settings.enableGeoLocation)
-            setEnableBehaviorTracking(site.settings.enableBehaviorTracking)
-            setDataRetentionDays(site.settings.dataRetentionDays)
-            setTrackingStartDelay(site.settings.trackingStartDelay || 0)
-            setUsePreGeneratedIntentUI(site.settings.usePreGeneratedIntentUI || false)
-            setIsUiInjectionEnabled(site.settings.isUiInjectionEnabled ?? true)
+            setEnableTracking(site.settings?.enableTracking ?? true)
+            setEnableGeoLocation(site.settings?.enableGeoLocation ?? true)
+            setEnableBehaviorTracking(site.settings?.enableBehaviorTracking ?? true)
+            setDataRetentionDays(site.settings?.dataRetentionDays ?? 90)
+            setTrackingStartDelay(site.settings?.trackingStartDelay ?? 0)
+            setUsePreGeneratedIntentUI(site.settings?.usePreGeneratedIntentUI ?? false)
+            setIsUiInjectionEnabled(site.settings?.isUiInjectionEnabled ?? true)
             // Ensure we handle legacy number format if API returns it, though updated API should return array
-            const limits = site.settings.maxInjectionsPerIntent;
+            const limits = site.settings?.maxInjectionsPerIntent;
             if (Array.isArray(limits)) {
                 setMaxInjectionsPerIntent(limits.map(l => ({ intent: l.intent, limit: l.limit })));
             } else if (typeof limits === 'number') {
@@ -115,16 +115,16 @@ export default function SiteSettingsPage() {
         setUpdating(true)
         try {
             await updateSite({
-                name,
-                domain: domain || undefined,
-                allowedDomains,
+                name: name.trim(),
+                domain: domain.trim() || undefined,
+                allowedDomains: allowedDomains.map(d => d.trim()).filter(Boolean),
                 isActive,
                 settings: {
                     enableTracking,
                     enableGeoLocation,
                     enableBehaviorTracking,
                     dataRetentionDays,
-                    trackingStartDelay,
+                    trackingStartDelay: Number.isFinite(trackingStartDelay) ? Math.max(0, trackingStartDelay) : 0,
                     usePreGeneratedIntentUI,
                     isUiInjectionEnabled,
                     maxInjectionsPerIntent
@@ -173,8 +173,9 @@ export default function SiteSettingsPage() {
     }
 
     const handleAddDomain = () => {
-        if (newDomain && !allowedDomains.includes(newDomain)) {
-            setAllowedDomains([...allowedDomains, newDomain])
+        const trimmed = newDomain.trim()
+        if (trimmed && !allowedDomains.includes(trimmed)) {
+            setAllowedDomains([...allowedDomains, trimmed])
             setNewDomain('')
         }
     }
@@ -200,13 +201,16 @@ export default function SiteSettingsPage() {
     }
 
     const handleUpdateIntentLimit = (index: number, field: 'intent' | 'limit', value: string | number) => {
-        const newLimits = [...maxInjectionsPerIntent];
-        if (field === 'limit') {
-            newLimits[index].limit = typeof value === 'string' ? parseInt(value) || 0 : value;
-        } else {
-            newLimits[index].intent = value as IntentCategory;
-        }
-        setMaxInjectionsPerIntent(newLimits);
+        setMaxInjectionsPerIntent(prev =>
+            prev.map((item, idx) => {
+                if (idx !== index) return item;
+                if (field === 'limit') {
+                    const parsed = typeof value === 'string' ? parseInt(value, 10) : value;
+                    return { ...item, limit: Number.isFinite(parsed) ? Math.max(0, parsed) : 0 };
+                }
+                return { ...item, intent: value as IntentCategory };
+            })
+        );
     }
 
     return (
@@ -476,7 +480,10 @@ export default function SiteSettingsPage() {
                                         max="60000"
                                         step="100"
                                         value={trackingStartDelay}
-                                        onChange={(e) => setTrackingStartDelay(parseInt(e.target.value))}
+                                        onChange={(e) => {
+                                            const parsed = parseInt(e.target.value, 10)
+                                            setTrackingStartDelay(Number.isFinite(parsed) ? Math.max(0, parsed) : 0)
+                                        }}
                                         className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                                     />
                                     <span className="font-semibold min-w-[50px]">

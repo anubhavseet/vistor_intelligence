@@ -59,13 +59,48 @@ export class TrackingService {
     //   throw new BadRequestException('Invalid API key');
     // }
 
+    // Enforce site status & tracking settings
+    const site = await this.sitesService.getSiteBySiteId(siteId);
+    if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false) {
+      return {
+        intent_category: 'Bouncer',
+        current_score: 0,
+        suggested_action: null,
+        ui_payload: null
+      };
+    }
+
+    const enableGeoLocation = site.settings?.enableGeoLocation !== false;
+    const enableBehaviorTracking = site.settings?.enableBehaviorTracking !== false;
+    const isUiInjectionEnabled = site.settings?.isUiInjectionEnabled !== false;
+
+    const effectiveSignals: SignalBatch = enableBehaviorTracking
+      ? data.signals
+      : {
+          ...data.signals,
+          dwell_time: {},
+          scroll_velocity: 0,
+          scroll_depth: 0,
+          hesitation_event: false,
+          rage_clicks: 0,
+          copy_text: [],
+          text_selections: [],
+          dead_clicks: [],
+          interactions: {},
+          forms: {},
+          mouse_trace: [],
+        };
+    if (!enableGeoLocation && effectiveSignals.geolocation) {
+      delete effectiveSignals.geolocation;
+    }
+
     // 2. Get or Create Session
     let session = await this.visitorSessionModel.findOne({ sessionId: data.sessionId, siteId });
 
     // Validate Timezone (Proxy Detection)
     // If browser timezone (metadata) differs from IP timezone (geo), it's likely a VPN/Proxy.
     let isLikelyVPN = false;
-    if (data.metadata && data.metadata.timezone && session && session.geo && session.geo.timezone) {
+    if (enableGeoLocation && data.metadata && data.metadata.timezone && session && session.geo && session.geo.timezone) {
       // Simple string check (e.g., 'America/New_York' vs 'Asia/Kolkata')
       // Ideally we check offsets, but string mismatch is a strong indicator of travel or VPN
       if (data.metadata.timezone !== session.geo.timezone) {
@@ -76,7 +111,6 @@ export class TrackingService {
     if (!session) {
       // Feature Limit Check
       // We must check if the site owner has exceeded their sessions bandwidth
-      const site = await this.sitesService.getSiteBySiteId(siteId);
       const limitCheck = await this.subscriptionService.checkFeatureLimit(site.userId.toString(), 'maxSessionsPerMonth');
 
       if (!limitCheck.allowed) {
@@ -85,9 +119,9 @@ export class TrackingService {
           await this.rawTrackingLogModel.create({
             siteId,
             sessionId: data.sessionId,
-            url: data.signals.url || '',
+            url: effectiveSignals.url || '',
             timestamp: new Date(),
-            raw_signals: data.signals,
+            raw_signals: effectiveSignals,
             ipHash: hashIP(data.ipAddress || '0.0.0.0'),
             userAgent: data.userAgent
           });
@@ -131,25 +165,27 @@ export class TrackingService {
         pagesVisited: []
       });
 
-      // Queue enrichment job
-      // If we have high-accuracy geolocation, we can pass it or update it directly.
-      // However, enrichment also provides Org data. So we still queue it.
-      await this.enrichmentQueue.add({
-        sessionId: session._id.toString(),
-        ipAddress: data.ipAddress,
-      });
+      // Queue enrichment job only if geo-location enrichment is enabled
+      if (enableGeoLocation) {
+        await this.enrichmentQueue.add({
+          sessionId: session._id.toString(),
+          ipAddress: data.ipAddress,
+        });
+      }
     }
 
     // High-Accuracy Geolocation Overwrite
-    if (data.signals.geolocation && data.signals.geolocation.lat) {
-      if (!session.geo) session.geo = {};
-      session.geo.lat = data.signals.geolocation.lat;
-      session.geo.lng = data.signals.geolocation.lng;
-      session.geo.accuracy = data.signals.geolocation.accuracy;
-      session.geo.source = 'gps';
-    } else if (!session.geo || !session.geo.lat) {
-      // Ensure source is IP if not overwritten
-      if (session.geo) session.geo.source = 'ip';
+    if (enableGeoLocation) {
+      if (effectiveSignals.geolocation && effectiveSignals.geolocation.lat) {
+        if (!session.geo) session.geo = {};
+        session.geo.lat = effectiveSignals.geolocation.lat;
+        session.geo.lng = effectiveSignals.geolocation.lng;
+        session.geo.accuracy = effectiveSignals.geolocation.accuracy;
+        session.geo.source = 'gps';
+      } else if (!session.geo || !session.geo.lat) {
+        // Ensure source is IP if not overwritten
+        if (session.geo) session.geo.source = 'ip';
+      }
     }
 
     // Raw Data Retention (Data Lake)
@@ -157,9 +193,9 @@ export class TrackingService {
       await this.rawTrackingLogModel.create({
         siteId,
         sessionId: data.sessionId,
-        url: data.signals.url || '',
+        url: effectiveSignals.url || '',
         timestamp: new Date(),
-        raw_signals: data.signals,
+        raw_signals: effectiveSignals,
         ipHash: hashIP(data.ipAddress || '0.0.0.0'),
         userAgent: data.userAgent
       });
@@ -169,7 +205,7 @@ export class TrackingService {
 
     // 3. Calculate Score & AI Analysis
     const currentScore = session.intentScore;
-    const intentResult = await this.intentService.analyzeAndGetUi(currentScore, data.signals, siteId);
+    const intentResult = await this.intentService.analyzeAndGetUi(currentScore, effectiveSignals, siteId);
 
     // 4. Update Session
     session.intentScore = intentResult.score;
@@ -177,36 +213,34 @@ export class TrackingService {
     session.lastActivityAt = new Date();
 
     // Update Pages Visited & Page Views
-    if (data.signals.url) {
-      if (!session.pagesVisited.includes(data.signals.url)) {
-        session.pagesVisited.push(data.signals.url);
-        // Only increment if it's a new page in this session
-        // (If strictly tracking views, check for page_view event below)
+    if (effectiveSignals.url) {
+      if (!session.pagesVisited.includes(effectiveSignals.url)) {
+        session.pagesVisited.push(effectiveSignals.url);
       }
     }
 
     // Check for explicit page_view events to increment count
-    if (data.signals.events && data.signals.events.some(e => e.type === 'page_view')) {
+    if (effectiveSignals.events && effectiveSignals.events.some(e => e.type === 'page_view')) {
       session.totalPageViews = (session.totalPageViews || 0) + 1;
-    } else if (session.totalPageViews === 0 && data.signals.url) {
+    } else if (session.totalPageViews === 0 && effectiveSignals.url) {
       // Fallback for initial/legacy sessions
       session.totalPageViews = 1;
     }
 
     // Update Session Metrics (Time & Scroll)
-    // dwell_time values are already in seconds. Multiple elements can be visible simultaneously,
-    // so use Math.max to get wall-clock time, not the sum of all element dwell times.
-    const dwellValues = Object.values(data.signals.dwell_time || {}) as number[];
-    const batchWallClockSeconds = dwellValues.length > 0 ? Math.max(...dwellValues) : 0;
-    session.totalTimeSpent = (session.totalTimeSpent || 0) + batchWallClockSeconds;
+    if (enableBehaviorTracking) {
+      const dwellValues = Object.values(effectiveSignals.dwell_time || {}) as number[];
+      const batchWallClockSeconds = dwellValues.length > 0 ? Math.max(...dwellValues) : 0;
+      session.totalTimeSpent = (session.totalTimeSpent || 0) + batchWallClockSeconds;
 
-    if (data.signals.scroll_depth) {
-      session.maxScrollDepth = Math.max(session.maxScrollDepth || 0, data.signals.scroll_depth);
+      if (effectiveSignals.scroll_depth) {
+        session.maxScrollDepth = Math.max(session.maxScrollDepth || 0, effectiveSignals.scroll_depth);
+      }
     }
 
     // Update referrer if not set
-    if (!session.referrer && data.signals.referrer) {
-      session.referrer = data.signals.referrer;
+    if (!session.referrer && effectiveSignals.referrer) {
+      session.referrer = effectiveSignals.referrer;
     }
 
     // Update VPN Flag based on Timezone Mismatch
@@ -216,9 +250,9 @@ export class TrackingService {
     }
 
     // Parse UTM Parameters if not set
-    if (data.signals.url && (!session.utmParams || session.utmParams.length === 0)) {
+    if (effectiveSignals.url && (!session.utmParams || session.utmParams.length === 0)) {
       try {
-        const urlObj = new URL(data.signals.url.startsWith('http') ? data.signals.url : `http://${data.signals.url}`);
+        const urlObj = new URL(effectiveSignals.url.startsWith('http') ? effectiveSignals.url : `http://${effectiveSignals.url}`);
         const params: string[] = [];
         urlObj.searchParams.forEach((value, key) => {
           if (key.startsWith('utm_')) {
@@ -238,13 +272,16 @@ export class TrackingService {
     // 5. Populate PageEvents
     const eventsToSave = [];
 
-    // Custom Events
-    if (data.signals.events) {
-      for (const evt of data.signals.events) {
+    // Custom Events (only keep page_view when behavior tracking is disabled)
+    if (effectiveSignals.events) {
+      for (const evt of effectiveSignals.events) {
+        if (!enableBehaviorTracking && evt.type !== 'page_view' && evt.type !== 'pageview') {
+          continue;
+        }
         eventsToSave.push({
           sessionId: data.sessionId,
           siteId,
-          pageUrl: data.signals.url || '',
+          pageUrl: effectiveSignals.url || '',
           eventType: evt.type,
           timestamp: new Date(evt.timestamp || Date.now()),
           metadata: (evt as any).payload || {}
@@ -253,13 +290,13 @@ export class TrackingService {
     }
 
     // Top Interactions (Clicks)
-    if (data.signals.interactions) {
-      for (const [selector, interaction] of Object.entries(data.signals.interactions)) {
+    if (enableBehaviorTracking && effectiveSignals.interactions) {
+      for (const [selector, interaction] of Object.entries(effectiveSignals.interactions)) {
         if (interaction.clicks > 0) {
           eventsToSave.push({
             sessionId: data.sessionId,
             siteId,
-            pageUrl: data.signals.url || '',
+            pageUrl: effectiveSignals.url || '',
             eventType: 'click', // Standardized click event
             timestamp: new Date(interaction.last_timestamp || Date.now()),
             metadata: {
@@ -284,7 +321,7 @@ export class TrackingService {
       intent_category: intentResult.category,
       current_score: intentResult.score,
       suggested_action: intentResult.suggestedAction,
-      ui_payload: intentResult.uiPayload || null
+      ui_payload: isUiInjectionEnabled ? (intentResult.uiPayload || null) : null
     };
   }
 
@@ -312,6 +349,13 @@ export class TrackingService {
     //   throw new BadRequestException('Invalid API key');
     // }
 
+    const site = await this.sitesService.getSiteBySiteId(siteId);
+    if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false) {
+      return { sessionId: event.sessionId || '' };
+    }
+    const enableGeoLocation = site.settings?.enableGeoLocation !== false;
+    const enableBehaviorTracking = site.settings?.enableBehaviorTracking !== false;
+
     const ipHash = hashIP(event.ipAddress);
     const uaInfo = parseUserAgent(event.userAgent || '');
     let sessionId = event.sessionId;
@@ -323,7 +367,6 @@ export class TrackingService {
 
     if (!session) {
       // Feature Limit Check
-      const site = await this.sitesService.getSiteBySiteId(siteId);
       const limitCheck = await this.subscriptionService.checkFeatureLimit(site.userId.toString(), 'maxSessionsPerMonth');
 
       if (!limitCheck.allowed) {
@@ -352,10 +395,12 @@ export class TrackingService {
         isActive: true,
         lastActivityAt: new Date(),
       });
-      await this.enrichmentQueue.add({
-        sessionId: session._id.toString(),
-        ipAddress: event.ipAddress,
-      });
+      if (enableGeoLocation) {
+        await this.enrichmentQueue.add({
+          sessionId: session._id.toString(),
+          ipAddress: event.ipAddress,
+        });
+      }
     } else {
       session.lastActivityAt = new Date();
       if (event.eventType === 'session_end') {
@@ -365,7 +410,11 @@ export class TrackingService {
       await session.save();
     }
 
-    if (event.pageUrl && ['page_view', 'scroll', 'click'].includes(event.eventType)) {
+    const allowedEventTypes = enableBehaviorTracking
+      ? ['page_view', 'scroll', 'click']
+      : ['page_view'];
+
+    if (event.pageUrl && allowedEventTypes.includes(event.eventType)) {
       await this.pageEventModel.create({
         sessionId,
         siteId,

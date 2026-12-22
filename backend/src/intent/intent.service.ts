@@ -115,12 +115,25 @@ export class IntentService {
     // 3. Concierge trigger (only remaining server-side UI generation)
     // The rest of UI injection is handled client-side with prefetched payloads.
     let uiPayload = null;
+    let siteForUi: any = null;
+    try {
+      siteForUi = await this.sitesService.getSiteBySiteId(siteId);
+    } catch (e) {
+      siteForUi = null;
+    }
+    const isUiInjectionEnabled =
+      siteForUi &&
+      !siteForUi.isDeleted &&
+      siteForUi.isActive &&
+      siteForUi.settings?.enableTracking !== false &&
+      siteForUi.settings?.isUiInjectionEnabled !== false;
+
     const stage = engagementContext?.stage || 0;
     const history = engagementContext?.injectionHistory || [];
     const conciergeSentThisSession = history.some(h => h.type === 'concierge');
     const recentDismissals = history.filter(h => h.dismissed && Date.now() - h.timestamp < 300000).length;
 
-    if (!conciergeSentThisSession && stage >= 2 && score >= 50 && recentDismissals < 2) {
+    if (isUiInjectionEnabled && !conciergeSentThisSession && stage >= 2 && score >= 50 && recentDismissals < 2) {
       let greeting = "Hi! 👋 I noticed you've been exploring — is there anything I can help you with?";
       if (detectedIntents.includes('price_sensitive')) {
         greeting = "Hi! 👋 I see you've been looking at our pricing. Happy to help you find the right plan!";
@@ -148,9 +161,8 @@ export class IntentService {
 
       // Track AI call usage
       try {
-        const site = await this.sitesService.getSiteBySiteId(siteId);
-        if (site?.userId) {
-          await this.subscriptionService.incrementUsage(site.userId.toString(), 'aiCallsMade');
+        if (siteForUi?.userId) {
+          await this.subscriptionService.incrementUsage(siteForUi.userId.toString(), 'aiCallsMade');
         }
       } catch (e) {
         this.logger.warn(`Failed to track AI call usage for site ${siteId}: ${e.message}`);

@@ -50,13 +50,14 @@ export class StreamProcessingService {
         siteId: string,
         ipAddress: string,
         userAgent: string,
-        metadata?: any
+        metadata?: any,
+        enableGeoLocation: boolean = true,
     ): Promise<void> {
         const ipHash = hashIP(ipAddress || '0.0.0.0');
         const uaInfo = parseUserAgent(userAgent || '');
 
         let initialGeo: any = undefined;
-        if (ipAddress && ipAddress !== '0.0.0.0') {
+        if (enableGeoLocation && ipAddress && ipAddress !== '0.0.0.0') {
             const geo = geoip.lookup(ipAddress);
             if (geo) {
                 initialGeo = {
@@ -100,7 +101,7 @@ export class StreamProcessingService {
             { upsert: true, new: true, rawResult: true },
         );
 
-        if (result) {
+        if (result && enableGeoLocation) {
             await this.enrichmentQueue.add({
                 sessionId: result._id.toString(),
                 ipAddress: ipAddress,
@@ -303,6 +304,7 @@ export class StreamProcessingService {
         sessionId: string,
         batch: any,
         intentResult?: { score: number; category: string },
+        enableGeoLocation: boolean = true,
     ) {
         const session = await this.visitorSessionModel.findOne({ sessionId, siteId });
         if (!session) {
@@ -360,14 +362,16 @@ export class StreamProcessingService {
         }
 
         // --- Geolocation GPS Overwrite ---
-        if (batch.geolocation && batch.geolocation.lat) {
-            if (!session.geo) session.geo = {};
-            session.geo.lat = batch.geolocation.lat;
-            session.geo.lng = batch.geolocation.lng;
-            session.geo.accuracy = batch.geolocation.accuracy;
-            session.geo.source = 'gps';
-        } else if (!session.geo || !session.geo.lat) {
-            if (session.geo) session.geo.source = 'ip';
+        if (enableGeoLocation) {
+            if (batch.geolocation && batch.geolocation.lat) {
+                if (!session.geo) session.geo = {};
+                session.geo.lat = batch.geolocation.lat;
+                session.geo.lng = batch.geolocation.lng;
+                session.geo.accuracy = batch.geolocation.accuracy;
+                session.geo.source = 'gps';
+            } else if (!session.geo || !session.geo.lat) {
+                if (session.geo) session.geo.source = 'ip';
+            }
         }
 
         // --- UTM Parsing ---

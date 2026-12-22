@@ -51,6 +51,61 @@ export class WebSocketTrackingResolver {
 
             this.logger.log(`[WebSocket] Received event: ${eventType} for site: ${siteId}, session: ${sessionId}`);
 
+            // Enforce site status & settings before processing any event
+            let site: any = null;
+            try {
+                site = await this.sitesService.getSiteBySiteId(siteId);
+            } catch (e) {
+                site = null;
+            }
+            if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false) {
+                return {
+                    success: false,
+                    sessionId,
+                    intentScore: 0,
+                    uiPayload: null,
+                    error: 'Tracking is disabled for this site',
+                };
+            }
+
+            const enableGeoLocation = site.settings?.enableGeoLocation !== false;
+            const enableBehaviorTracking = site.settings?.enableBehaviorTracking !== false;
+            const isUiInjectionEnabled = site.settings?.isUiInjectionEnabled !== false;
+
+            // Block behavioral events when disabled
+            const behavioralEventTypes = ['click', 'scroll', 'mousemove', 'form_focus', 'form_blur', 'rage_click', 'exit_intent'];
+            if (!enableBehaviorTracking && behavioralEventTypes.includes(eventType)) {
+                return {
+                    success: true,
+                    sessionId,
+                    intentScore: 0,
+                    uiPayload: null,
+                };
+            }
+
+            // Strip disabled geolocation / behavioral fields from signals_batch
+            if (data && typeof data === 'object') {
+                if (!enableGeoLocation && data.geolocation) {
+                    delete data.geolocation;
+                }
+                if (!enableBehaviorTracking && eventType === 'signals_batch') {
+                    data = {
+                        ...data,
+                        dwell_time: {},
+                        scroll_velocity: 0,
+                        scroll_depth: 0,
+                        hesitation_event: false,
+                        rage_clicks: 0,
+                        copy_text: [],
+                        text_selections: [],
+                        dead_clicks: [],
+                        interactions: {},
+                        forms: {},
+                        mouse_trace: [],
+                    };
+                }
+            }
+
             // Get or create session
             let session = await this.sessionManager.getSession(sessionId);
             if (!session) {
@@ -79,7 +134,8 @@ export class WebSocketTrackingResolver {
                     siteId,
                     ipAddress,
                     userAgent,
-                    metadata
+                    metadata,
+                    enableGeoLocation,
                 );
 
                 session = await this.sessionManager.getSession(sessionId);
@@ -102,9 +158,8 @@ export class WebSocketTrackingResolver {
                 const intentResult = await this.updateIntentScore(sessionId, eventType, data);
                 intentScore = intentResult.score;
 
-                // Only propagate server-side UI payload for concierge chat
-                // (all other injections are handled client-side from prefetched payloads)
-                if (intentResult.uiPayload && intentResult.uiPayload.type === 'concierge') {
+                // Only propagate server-side UI payload for concierge chat when UI injection is enabled
+                if (isUiInjectionEnabled && intentResult.uiPayload && intentResult.uiPayload.type === 'concierge') {
                     uiPayload = intentResult.uiPayload;
                 }
 
@@ -182,6 +237,7 @@ export class WebSocketTrackingResolver {
                         sessionId,
                         data,
                         { score: intentResult.score, category: intentResult.category },
+                        enableGeoLocation,
                     );
                 } else {
                     await this.streamProcessor.updatePersistentSession(
@@ -189,6 +245,7 @@ export class WebSocketTrackingResolver {
                         sessionId,
                         { url: data?.url },
                         { score: intentResult.score, category: intentResult.category },
+                        enableGeoLocation,
                     );
                 }
             }

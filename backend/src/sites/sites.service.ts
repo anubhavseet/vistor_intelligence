@@ -37,7 +37,7 @@ export class SitesService {
   }
 
   async getUserSites(userId: string): Promise<Site[]> {
-    return this.siteModel.find({ userId, isActive: true });
+    return this.siteModel.find({ userId, isDeleted: { $ne: true } });
   }
 
   async getAllSites(): Promise<Site[]> {
@@ -55,12 +55,19 @@ export class SitesService {
       throw new ForbiddenException('Not authorized to update this site');
     }
 
-    // Handle settings update separately to merge properly
+    // Handle settings update separately to merge properly without spreading Mongoose internals
     if (updates.settings) {
+      const existingSettings =
+        typeof (site.settings as any)?.toObject === 'function'
+          ? (site.settings as any).toObject()
+          : site.settings || {};
       site.settings = {
-        ...site.settings,
+        ...existingSettings,
         ...updates.settings,
       };
+      if (typeof (site as any).markModified === 'function') {
+        (site as any).markModified('settings');
+      }
       delete updates.settings;
     }
 
@@ -76,7 +83,9 @@ export class SitesService {
       throw new ForbiddenException('Not authorized to delete this site');
     }
 
-    // Soft delete by setting isActive to false
+    // Soft delete: mark both isDeleted and isActive=false so deleted sites stay hidden
+    // while merely disabled sites remain visible in the dashboard to re-enable.
+    site.isDeleted = true;
     site.isActive = false;
     await site.save();
 

@@ -17,6 +17,10 @@
         idleThreshold: 1000,
         maxRetries: 3,
         startUpDelay: 1000,
+        enableTracking: true,
+        enableGeoLocation: true,
+        enableBehaviorTracking: true,
+        usePreGeneratedIntentUI: false,
         isUiInjectionEnabled: true,
         maxInjectionsPerIntent: {
             'low_intent': 3,
@@ -36,8 +40,14 @@
         let nextId = 0;
         let pendingMessages = [];
         let acknowledged = false;
+        let reconnectTimer = null;
+        let stopped = false;
 
         const connect = () => {
+            if (stopped) return;
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
             if (connectionAttempts >= maxReconnectAttempts) {
                 console.error('[Tracker] Max reconnection attempts reached');
                 return;
@@ -49,7 +59,6 @@
 
             ws.onopen = () => {
                 console.log('[Tracker] ✅ Connected to GraphQL WebSocket');
-                connectionAttempts = 0;
                 console.log('[Tracker] Sending connection_init...');
                 send({ type: 'connection_init' });
             };
@@ -70,9 +79,16 @@
             };
 
             ws.onclose = (event) => {
-                console.log(`[Tracker] ❌ Disconnected (Code: ${event.code}), reconnecting...`);
                 acknowledged = false;
-                setTimeout(connect, 2000);
+                if (stopped) return;
+                if (connectionAttempts >= maxReconnectAttempts) {
+                    console.error('[Tracker] Max reconnection attempts reached');
+                    return;
+                }
+                const delay = Math.min(2000 * Math.pow(1.5, connectionAttempts - 1), 30000);
+                console.log(`[Tracker] ❌ Disconnected (Code: ${event.code}), reconnecting in ${Math.round(delay)}ms...`);
+                clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(connect, delay);
             };
         };
 
@@ -81,9 +97,16 @@
             const isInit = message.type === 'connection_init';
 
             if (isOpen && (acknowledged || isInit)) {
-                console.log('[Tracker] 📤 Sending:', message.type, message.id || '');
-                ws.send(JSON.stringify(message));
-            } else {
+                try {
+                    console.log('[Tracker] 📤 Sending:', message.type, message.id || '');
+                    ws.send(JSON.stringify(message));
+                } catch (e) {
+                    console.warn('[Tracker] WS Send Error', e);
+                    if (message.type !== 'subscribe' && !isInit) {
+                        pendingMessages.push(message);
+                    }
+                }
+            } else if (message.type !== 'subscribe' && !isInit) {
                 console.log('[Tracker] ⏳ Queuing message:', message.type, `(Open: ${isOpen}, Ack: ${acknowledged})`);
                 pendingMessages.push(message);
             }
@@ -95,15 +118,16 @@
             if (type === 'connection_ack') {
                 console.log('[Tracker] ✅ Connection Acknowledged! Flushing queue...');
                 acknowledged = true;
-                // Resend pending
+                connectionAttempts = 0;
+                // Flush non-subscribe pending messages
                 while (pendingMessages.length > 0) {
                     const msg = pendingMessages.shift();
                     console.log('[Tracker] 📤 Resending queued:', msg.type, msg.id || '');
                     send(msg);
                 }
-                // Resubscribe
+                // Send active subscriptions/operations exactly once (avoids duplicates & stale timed-out ops)
                 subscriptions.forEach((sub, subId) => {
-                    console.log('[Tracker] 🔄 Resubscribing:', subId);
+                    console.log('[Tracker] 🔄 Subscribing:', subId);
                     send({ id: subId, type: 'subscribe', payload: sub.payload });
                 });
             } else if (type === 'next' && id) {
@@ -122,9 +146,13 @@
         const subscribe = (query, variables, onData, onError) => {
             const id = String(nextId++);
             subscriptions.set(id, { payload: { query, variables }, onData, onError });
-            send({ id, type: 'subscribe', payload: { query, variables } });
+            if (ws && ws.readyState === WebSocket.OPEN && acknowledged) {
+                send({ id, type: 'subscribe', payload: { query, variables } });
+            }
             return () => {
-                send({ id, type: 'complete' });
+                if (ws && ws.readyState === WebSocket.OPEN && acknowledged) {
+                    send({ id, type: 'complete' });
+                }
                 subscriptions.delete(id);
             };
         };
@@ -151,19 +179,30 @@
                     }
                 });
 
-                send({ id, type: 'subscribe', payload: { query, variables } });
+                if (ws && ws.readyState === WebSocket.OPEN && acknowledged) {
+                    send({ id, type: 'subscribe', payload: { query, variables } });
+                }
             });
         };
 
+        const close = () => {
+            stopped = true;
+            clearTimeout(reconnectTimer);
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        };
+
         connect();
-        return { subscribe, execute, send };
+        return { subscribe, execute, send, close };
     };
 
     // --- Main Tracker Class ---
     class VisitorIntelligenceTracker {
         constructor(config) {
             this.siteId = config.siteId;
-            this.apiUrl = config.apiUrl || 'https://vistor-intelligence.vercel.app';
+            this.apiUrl = config.apiUrl || window.location.origin;
 
             // Normalize WebSocket URL
             let wsUrl = this.apiUrl.replace('https://', 'wss://').replace('http://', 'ws://');
@@ -182,8 +221,9 @@
             this.setStorage('vi_session_id', this.sessionId);
             this.setStorage('vi_user_id', this.userId);
 
-            this.client = createGraphQLWSClient(this.wsUrl);
+            this.client = null; // Initialized after config validates site/domain/settings
             this.isTrackingActive = false;
+            this._starting = false;
 
             // Buffer for offline events
             this.eventBuffer = [];
@@ -195,7 +235,7 @@
             // Internal State for calculations
             this.lastScrollY = window.scrollY;
             this.lastScrollTime = Date.now();
-            this.clickCounts = {};
+            this.clickCounts = new WeakMap();
             this.ctaHoverTimer = null;
             this.activeDwellTimers = {};
             this.accumulatedDwell = {};
@@ -320,11 +360,22 @@
                             return;
                         }
 
-                        // Domain Check
+                        // Domain Check (exact or subdomain match, strip protocol/path/port)
                         if (config.allowedDomains && config.allowedDomains.length > 0) {
-                            const hostname = window.location.hostname;
-                            const isAllowed = config.allowedDomains.some(d => hostname.includes(d));
-                            if (!isAllowed && !hostname.includes('localhost')) {
+                            const hostname = window.location.hostname.toLowerCase();
+                            const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.localhost');
+                            const isAllowed = config.allowedDomains.some(d => {
+                                if (!d) return false;
+                                const cleaned = String(d)
+                                    .trim()
+                                    .toLowerCase()
+                                    .replace(/^https?:\/\//, '')
+                                    .split('/')[0]
+                                    .split(':')[0];
+                                if (!cleaned) return false;
+                                return hostname === cleaned || hostname.endsWith('.' + cleaned);
+                            });
+                            if (!isAllowed && !isLocalhost) {
                                 console.warn(`[Tracker] Domain ${hostname} not allowed`);
                                 return;
                             }
@@ -334,19 +385,22 @@
                         if (config.settings) {
                             try {
                                 const settings = JSON.parse(config.settings);
-                                if (settings.trackingStartDelay) CONFIG.startUpDelay = settings.trackingStartDelay;
-                                if (typeof settings.isUiInjectionEnabled !== 'undefined') CONFIG.isUiInjectionEnabled = settings.isUiInjectionEnabled;
-                                if (settings.maxInjectionsPerIntent && Array.isArray(settings.maxInjectionsPerIntent)) {
-                                    if (settings.maxInjectionsPerIntent.length > 0) {
-                                        // Use only the objects coming from the API, do not merge with defaults
-                                        const limitMap = {};
-                                        settings.maxInjectionsPerIntent.forEach(item => {
-                                            if (item && item.intent) {
-                                                limitMap[item.intent.toLowerCase()] = item.limit;
-                                            }
-                                        });
-                                        CONFIG.maxInjectionsPerIntent = limitMap;
-                                    }
+                                if (typeof settings.enableTracking === 'boolean') CONFIG.enableTracking = settings.enableTracking;
+                                if (typeof settings.enableGeoLocation === 'boolean') CONFIG.enableGeoLocation = settings.enableGeoLocation;
+                                if (typeof settings.enableBehaviorTracking === 'boolean') CONFIG.enableBehaviorTracking = settings.enableBehaviorTracking;
+                                if (typeof settings.usePreGeneratedIntentUI === 'boolean') CONFIG.usePreGeneratedIntentUI = settings.usePreGeneratedIntentUI;
+                                if (typeof settings.trackingStartDelay === 'number' && !isNaN(settings.trackingStartDelay)) {
+                                    CONFIG.startUpDelay = Math.max(0, settings.trackingStartDelay);
+                                }
+                                if (typeof settings.isUiInjectionEnabled === 'boolean') CONFIG.isUiInjectionEnabled = settings.isUiInjectionEnabled;
+                                if (Array.isArray(settings.maxInjectionsPerIntent)) {
+                                    const limitMap = {};
+                                    settings.maxInjectionsPerIntent.forEach(item => {
+                                        if (item && item.intent) {
+                                            limitMap[String(item.intent).toLowerCase()] = item.limit;
+                                        }
+                                    });
+                                    CONFIG.maxInjectionsPerIntent = limitMap;
                                 } else if (typeof settings.maxInjectionsPerIntent === 'number') {
                                     // Fallback for legacy number format
                                     CONFIG.maxInjectionsPerIntent = { 'general': settings.maxInjectionsPerIntent };
@@ -354,16 +408,36 @@
                             } catch (e) { }
                         }
 
+                        if (!CONFIG.enableTracking) {
+                            console.log('[Tracker] Tracking disabled by site settings');
+                            return;
+                        }
+
                         // Prefetch UI payloads + intent selectors in parallel (non-blocking)
                         // Fire them asynchronously so they don't block startTracking (zero time lag)
-                        this._prefetchIntentPayloads();
-                        this._prefetchIntentSelectors();
+                        if (CONFIG.isUiInjectionEnabled) {
+                            this._prefetchIntentPayloads();
+                        } else {
+                            this.intentPayloads = {};
+                            try {
+                                localStorage.removeItem('vi_intent_payloads_' + this.siteId);
+                                localStorage.removeItem(this._getPersistedInjectionsKey());
+                                sessionStorage.removeItem('vi_last_intent_' + this.siteId);
+                                this._lastInjectedIntent = null;
+                            } catch (e) { }
+                        }
+                        if (CONFIG.enableBehaviorTracking) {
+                            this._prefetchIntentSelectors();
+                        } else {
+                            this.intentSelectorMap = {};
+                            try { localStorage.removeItem('vi_intent_selectors_' + this.siteId); } catch (e) { }
+                        }
 
                         this.startTracking();
 
                     } catch (e) {
-                        console.warn('[Tracker] Config Fetch Failed - Starting Anyway', e);
-                        this.startTracking();
+                        console.warn('[Tracker] Config Fetch Failed - Not Starting (fail closed)', e);
+                        return;
                     }
                 }, 1000);
 
@@ -430,7 +504,7 @@
                     httpUrl = httpUrl.endsWith('/') ? httpUrl + 'graphql' : httpUrl + '/graphql';
                 }
 
-                await fetch(httpUrl, {
+                const res = await fetch(httpUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -439,8 +513,10 @@
                     })
                 });
                 console.log('[Tracker] Session bootstrapped via HTTP');
+                return res.ok;
             } catch (e) {
                 console.warn('[Tracker] Session bootstrap failed (will fallback to WS)', e);
+                return false;
             }
         }
 
@@ -514,12 +590,16 @@
                                 if (shadow) {
                                     const targetSelector = host.getAttribute('data-vi-target') || 'unknown';
                                     const position = host.getAttribute('data-vi-position') || 'afterend';
+                                    const freshSelector = fresh.targetSelector || targetSelector;
+                                    const freshPosition = fresh.injectionPosition || position;
                                     const currentFingerprint = host.getAttribute('data-vi-fingerprint');
-                                    const freshFingerprint = `inline_inject|${targetSelector}|${position}|${(fresh.html || '').substring(0, 150)}`;
+                                    const freshFingerprint = `inline_inject|${freshSelector}|${freshPosition}|${(fresh.html || '').substring(0, 150)}`;
 
                                     if (currentFingerprint !== freshFingerprint) {
                                         console.log(`[Tracker] 🔄 Hot-updating restored injection ${uniqueId} with fresh dashboard payload for intent: ${intent}`);
                                         host.setAttribute('data-vi-fingerprint', freshFingerprint);
+                                        host.setAttribute('data-vi-target', freshSelector);
+                                        host.setAttribute('data-vi-position', freshPosition);
                                         shadow.innerHTML = `
                                               <style>
                                                   ${fresh.css || ''}
@@ -554,7 +634,7 @@
                                             closeBtn.addEventListener('click', () => { this._clearPersistedInjection(baseId); }, { once: true });
                                         }
                                         // Ensure localStorage has the newest fingerprint copy
-                                        this._persistInlineInjection(intent, host.getAttribute('data-vi-original-id') || uniqueId, targetSelector, position, fresh.html, fresh.css, fresh.js);
+                                        this._persistInlineInjection(intent, host.getAttribute('data-vi-original-id') || uniqueId, freshSelector, freshPosition, fresh.html, fresh.css, fresh.js);
                                     }
                                 }
                             }
@@ -632,39 +712,65 @@
         }
 
         async startTracking() {
-            if (this.isTrackingActive) return;
+            if (this.isTrackingActive || this._starting) return;
+            this._starting = true;
+
+            if (!this.client) {
+                this.client = createGraphQLWSClient(this.wsUrl);
+            }
 
             // 1. Bootstrap Session via HTTP (for rich context)
-            await this.bootstrapSession();
+            const bootstrapped = await this.bootstrapSession();
             console.log('[Tracker] Session bootstrapped');
             this.setupSubscriptions();
 
             // 2. Start Tracking (with delay)
             setTimeout(() => {
                 this.isTrackingActive = true;
-                this.setupEventListeners();
-                this.initObserver(); // Dwell time
+                if (CONFIG.enableBehaviorTracking) {
+                    this.setupEventListeners();
+                    this.initObserver(); // Dwell time
+                }
                 this.initPerformanceObserver();
-                this.fetchGeolocation();
+                if (CONFIG.enableGeoLocation) {
+                    this.fetchGeolocation();
+                }
 
                 // Start batch interval
                 setInterval(() => this.sendBatch(), CONFIG.batchInterval);
 
+                // Pause/resume dwell timers when tab visibility changes
+                document.addEventListener('visibilitychange', () => {
+                    const now = Date.now();
+                    if (document.visibilityState === 'hidden') {
+                        for (const id in this.activeDwellTimers) {
+                            this.accumulatedDwell[id] = (this.accumulatedDwell[id] || 0) + (now - this.activeDwellTimers[id]);
+                            delete this.activeDwellTimers[id];
+                        }
+                    } else if (CONFIG.enableBehaviorTracking) {
+                        this.initObserver();
+                    }
+                });
+
                 console.log('[Tracker] Tracking Active');
 
-                // Send initial pageview immediately
-                this.trackEvent('pageview', {
-                    url: window.location.href,
-                    title: document.title,
-                    referrer: document.referrer
-                });
+                // Send initial pageview over WS only if HTTP bootstrap didn't already record it
+                if (!bootstrapped) {
+                    this.trackEvent('pageview', {
+                        url: window.location.href,
+                        title: document.title,
+                        referrer: document.referrer
+                    });
+                }
 
                 // Restore any persisted inline injections from previous sessions.
                 // 500ms: let DOM settle but fire fast enough that visitor sees it immediately.
                 // 600ms: fast-path re-inject from intent classification if no localStorage entry exists
                 //         (handles the case where localStorage was cleared but sessionStorage intent is still set).
-                setTimeout(() => this._restoreInlineInjections(), 500);
-                setTimeout(() => this._maybeReInjectFromIntent(), 600);
+                if (CONFIG.isUiInjectionEnabled) {
+                    setTimeout(() => this._restoreInlineInjections(), 500);
+                    setTimeout(() => this._maybeReInjectFromIntent(), 600);
+                }
 
             }, CONFIG.startUpDelay);
 
@@ -676,28 +782,31 @@
             // In SPAs (React, Next.js, Vue), the page doesn't fully reload. We must intercept
             // History API changes and popstate events to clear detached DOM nodes and re-trigger
             // the restore logic, otherwise injections disappear forever.
-            let lastUrl = window.location.href;
-            const handleUrlChange = () => {
-                if (lastUrl !== window.location.href) {
-                    lastUrl = window.location.href;
-                    this._handleSpaNavigation();
-                }
-            };
+            if (!window.__viHistoryPatched) {
+                window.__viHistoryPatched = true;
+                let lastUrl = window.location.href;
+                const handleUrlChange = () => {
+                    if (lastUrl !== window.location.href) {
+                        lastUrl = window.location.href;
+                        this._handleSpaNavigation();
+                    }
+                };
 
-            // 1. Intercept pushState and replaceState (used by routers like React Router / Next.js)
-            const originalPushState = history.pushState;
-            history.pushState = function () {
-                originalPushState.apply(this, arguments);
-                handleUrlChange();
-            };
-            const originalReplaceState = history.replaceState;
-            history.replaceState = function () {
-                originalReplaceState.apply(this, arguments);
-                handleUrlChange();
-            };
+                // 1. Intercept pushState and replaceState (used by routers like React Router / Next.js)
+                const originalPushState = history.pushState;
+                history.pushState = function () {
+                    originalPushState.apply(this, arguments);
+                    handleUrlChange();
+                };
+                const originalReplaceState = history.replaceState;
+                history.replaceState = function () {
+                    originalReplaceState.apply(this, arguments);
+                    handleUrlChange();
+                };
 
-            // 2. Listen to back/forward browser buttons
-            window.addEventListener('popstate', handleUrlChange);
+                // 2. Listen to back/forward browser buttons
+                window.addEventListener('popstate', handleUrlChange);
+            }
         }
 
         /**
@@ -719,19 +828,33 @@
             // to reflect reality so the system doesn't think the injection is still active.
             for (const [id, entry] of this.activeInjections.entries()) {
                 const el = (entry instanceof HTMLElement) ? entry : entry.element;
-                if (!document.contains(el)) {
+                if (!el || !document.contains(el)) {
                     console.log(`[Tracker] 🧹 Cleaning up detached injection reference: ${id}`);
+                    if (entry && entry.tooltipHost && entry.tooltipHost instanceof HTMLElement) {
+                        entry.tooltipHost.remove();
+                    }
                     this.activeInjections.delete(id);
+                }
+            }
+
+            // Flush & clear dwell timers for elements removed during SPA navigation
+            const now = Date.now();
+            for (const id in this.activeDwellTimers) {
+                if (!document.getElementById(id)) {
+                    this.accumulatedDwell[id] = (this.accumulatedDwell[id] || 0) + (now - this.activeDwellTimers[id]);
+                    delete this.activeDwellTimers[id];
                 }
             }
 
             // 3. Trigger the restoration cycle again
             // Delay slightly to let the UI framework (React/Vue/etc) render the new page elements.
             setTimeout(() => {
-                this._restoreInlineInjections();
-                this.initObserver(); // Restart dwell observation on new elements
+                if (CONFIG.isUiInjectionEnabled) this._restoreInlineInjections();
+                if (CONFIG.enableBehaviorTracking) this.initObserver(); // Restart dwell observation on new elements
             }, 500);
-            setTimeout(() => this._maybeReInjectFromIntent(), 600);
+            setTimeout(() => {
+                if (CONFIG.isUiInjectionEnabled) this._maybeReInjectFromIntent();
+            }, 600);
         }
 
         // ---- Inline Injection Persistence (localStorage) ----
@@ -803,6 +926,7 @@
         }
 
         _restoreInlineInjections() {
+            if (!CONFIG.isUiInjectionEnabled) return;
             try {
                 const key = this._getPersistedInjectionsKey();
                 console.log(`[Tracker] [Restore] Checking localStorage for persisted injections. Key: "${key}"`);
@@ -1025,9 +1149,27 @@
         }
 
         async flushBuffer() {
-            while (this.eventBuffer.length > 0 && this.isOnline) {
-                const event = this.eventBuffer.shift();
-                await this.sendEventToBackend(event).catch(() => this.eventBuffer.unshift(event));
+            if (this._flushing || !this.isOnline || this.eventBuffer.length === 0) return;
+            this._flushing = true;
+            try {
+                const batch = this.eventBuffer.splice(0, this.eventBuffer.length);
+                const failed = [];
+                for (const event of batch) {
+                    if (!this.isOnline) {
+                        failed.push(event);
+                        continue;
+                    }
+                    try {
+                        await this.sendEventToBackend(event);
+                    } catch (e) {
+                        failed.push(event);
+                    }
+                }
+                if (failed.length > 0) {
+                    this.eventBuffer.unshift(...failed);
+                }
+            } finally {
+                this._flushing = false;
             }
         }
 
@@ -1055,9 +1197,17 @@
             // 3. Check if any data to send
             const hasData = Object.keys(this.signals.dwell_time).length > 0 ||
                 this.signals.scroll_velocity > 0 ||
+                this.signals.scroll_depth > 0 ||
+                this.signals.hesitation_event ||
                 this.signals.events.length > 0 ||
                 this.signals.rage_clicks > 0 ||
-                this.signals.copy_text.length > 0;
+                this.signals.copy_text.length > 0 ||
+                this.signals.text_selections.length > 0 ||
+                this.signals.dead_clicks.length > 0 ||
+                Object.keys(this.signals.interactions).length > 0 ||
+                Object.keys(this.signals.forms).length > 0 ||
+                this.signals.errors.length > 0 ||
+                Boolean(this.signals.geolocation);
 
             if (!hasData) return;
 
@@ -1187,6 +1337,7 @@
          * Respects all existing cooldown, dedup, and limit guard rails.
          */
         _maybeInjectLocal(intentKey) {
+            if (!CONFIG.isUiInjectionEnabled) return;
             if (!this.intentPayloads || !this.intentPayloads[intentKey]) return;
 
             // Cooldown: minimum 60s between injections
@@ -1242,6 +1393,7 @@
          * dedup guard in handleUIInjection will skip this silently.
          */
         _maybeReInjectFromIntent() {
+            if (!CONFIG.isUiInjectionEnabled) return;
             const intent = this._lastInjectedIntent;
             if (!intent) return;
             if (!this.intentPayloads || !this.intentPayloads[intent]) {
@@ -1292,7 +1444,7 @@
         getSelector(el) {
             if (!el) return '';
             if (el.id) return '#' + el.id;
-            // Simplified selector
+            if (!el.tagName) return '';
             return el.tagName.toLowerCase();
         }
 
@@ -1300,23 +1452,20 @@
             // Click & Rage Click
             document.addEventListener('click', (e) => {
                 if (!this.isTrackingActive) return;
-                const target = e.target;
+                const target = e.target instanceof Element ? e.target : e.target?.parentElement;
+                if (!target) return;
                 const selector = this.getSelector(target);
                 const now = Date.now();
 
-                // 1. Rage Click Detection
-                if (!this.clickCounts[selector]) {
-                    this.clickCounts[selector] = { count: 1, firstClick: now };
+                // 1. Rage Click Detection (tracked per exact DOM element)
+                const prevClick = this.clickCounts.get(target);
+                if (!prevClick || now - prevClick.firstClick >= 1000) {
+                    this.clickCounts.set(target, { count: 1, firstClick: now });
                 } else {
-                    const data = this.clickCounts[selector];
-                    if (now - data.firstClick < 1000) {
-                        data.count++;
-                        if (data.count === 4) {
-                            this.signals.rage_clicks++;
-                            this.trackEvent('rage_click', { selector }); // Immediate alert
-                        }
-                    } else {
-                        this.clickCounts[selector] = { count: 1, firstClick: now };
+                    prevClick.count++;
+                    if (prevClick.count === 4) {
+                        this.signals.rage_clicks++;
+                        this.trackEvent('rage_click', { selector }); // Immediate alert
                     }
                 }
 
@@ -1362,7 +1511,8 @@
             // Hesitation (Hovering CTA)
             document.addEventListener('mousemove', (e) => {
                 if (!this.isTrackingActive) return;
-                const cta = e.target.closest('button, a, .cta');
+                const target = e.target instanceof Element ? e.target : e.target?.parentElement;
+                const cta = target ? target.closest('button, a, .cta') : null;
                 if (cta) {
                     if (!this.ctaHoverTimer) {
                         this.ctaHoverTimer = setTimeout(() => {
@@ -1574,7 +1724,7 @@
             const currentCount = this.injectionCounts[intentType] || 0;
             let maxLimit = CONFIG.maxInjectionsPerIntent[intentType];
             if (typeof maxLimit === 'undefined') {
-                maxLimit = CONFIG.maxInjectionsPerIntent['general'] || 3;
+                maxLimit = CONFIG.maxInjectionsPerIntent['general'] ?? 3;
             }
             if (currentCount >= maxLimit) {
                 console.log(`[Tracker] Max injections reached for intent: ${intentType} (${currentCount}/${maxLimit})`);
@@ -1590,26 +1740,31 @@
             this.lastInjectionId = uniqueId;
 
             // Route to the appropriate mutation handler
+            let injected = false;
             switch (mutationType) {
                 case 'highlight':
-                    this._handleHighlight(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, highlight_css, priority);
+                    injected = this._handleHighlight(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, highlight_css, priority);
                     break;
                 case 'modify':
-                    this._handleModify(uniqueId, injection_target_selector, javascript_payload, css_modifications, priority);
+                    injected = this._handleModify(uniqueId, injection_target_selector, javascript_payload, css_modifications, priority);
                     break;
                 case 'replace':
-                    this._handleReplace(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, priority);
+                    injected = this._handleReplace(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, priority);
                     break;
                 case 'concierge':
-                    this._handleConcierge(uniqueId, html_payload, priority);
+                    injected = this._handleConcierge(uniqueId, html_payload, priority);
                     break;
                 case 'inline_inject':
-                    this._handleInlineInject(uniqueId, injection_target_selector, injection_position, html_payload, scoped_css, javascript_payload, priority, intentType);
+                    injected = this._handleInlineInject(uniqueId, injection_target_selector, injection_position, html_payload, scoped_css, javascript_payload, priority, intentType);
                     break;
                 case 'inject':
                 default:
-                    this._handleInject(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, priority);
+                    injected = this._handleInject(uniqueId, injection_target_selector, html_payload, scoped_css, javascript_payload, priority);
                     break;
+            }
+
+            if (!injected) {
+                return;
             }
 
             // Increment injection count (only for new injections, not restores)
@@ -1674,6 +1829,7 @@
 
             this._attachInteractionTracking(shadow, host, uniqueId);
             this.activeInjections.set(uniqueId, host);
+            return true;
         }
 
         // --- Mutation Type: INLINE_INJECT (Block flow Shadow DOM adjacent to existing element) ---
@@ -1687,7 +1843,7 @@
             const targetElement = document.querySelector(targetSelector);
             if (!targetElement) {
                 console.warn(`[Tracker] Inline inject: target not found: ${targetSelector}. Skipping inline injection.`);
-                return;
+                return false;
             }
 
             const host = document.createElement('div');
@@ -1753,6 +1909,7 @@
                     this._clearPersistedInjection(baseId);
                 }, { once: true });
             }
+            return true;
         }
 
         // --- Mutation Type: HIGHLIGHT (CSS highlight + tooltip) ---
@@ -1760,10 +1917,11 @@
             const target = document.querySelector(targetSelector);
             if (!target) {
                 console.warn(`[Tracker] Highlight target not found: ${targetSelector}`);
-                return;
+                return false;
             }
 
             const originalStyles = target.getAttribute('style') || '';
+            const originalAnimation = target.style.animation || '';
             const highlightStyles = highlightCss || 'outline: 3px solid #2563eb; outline-offset: 4px; box-shadow: 0 0 0 4px rgba(37,99,235,0.2); transition: all 0.3s ease;';
             target.style.cssText = originalStyles + '; ' + highlightStyles;
 
@@ -1780,11 +1938,14 @@
             }
             target.style.animation = 'vi-pulse 2s infinite';
 
+            const fingerprint = `highlight|${targetSelector}||${(tooltipHtml || '').substring(0, 150)}`;
+            let tooltipHost = null;
+
             if (tooltipHtml) {
-                const tooltipHost = document.createElement('div');
+                tooltipHost = document.createElement('div');
                 tooltipHost.id = `vi-ai-${uniqueId}`;
                 tooltipHost.setAttribute('data-vi-injection', uniqueId);
-                tooltipHost.setAttribute('data-vi-fingerprint', `highlight|${targetSelector}||${(tooltipHtml || '').substring(0, 150)}`);
+                tooltipHost.setAttribute('data-vi-fingerprint', fingerprint);
                 tooltipHost.style.cssText = `position: absolute; z-index: ${2147483600 + priority};`;
 
                 const shadow = tooltipHost.attachShadow({ mode: 'open' });
@@ -1806,7 +1967,7 @@
                 `;
 
                 const rect = target.getBoundingClientRect();
-                tooltipHost.style.position = 'fixed';
+                tooltipHost.style.position = 'absolute';
                 tooltipHost.style.top = `${rect.bottom + window.scrollY + 8}px`;
                 tooltipHost.style.left = `${rect.left + window.scrollX}px`;
                 tooltipHost.style.maxWidth = '300px';
@@ -1815,22 +1976,25 @@
 
                 shadow.addEventListener('click', (e) => {
                     const t = e.target;
-                    if (t.classList.contains('vi-internal-close') || t.classList.contains('vi-tooltip-close') || t.closest('[data-action="close"]')) {
+                    if (t && (t.classList?.contains('vi-internal-close') || t.classList?.contains('vi-tooltip-close') || t.closest?.('[data-action="close"]'))) {
                         tooltipHost.remove();
-                        target.style.cssText = originalStyles;
-                        target.style.animation = '';
+                        target.setAttribute('style', originalStyles);
+                        target.style.animation = originalAnimation;
                         this.activeInjections.delete(uniqueId);
+                        this._markInjectionDismissed(uniqueId);
                         this.trackEvent('injection_dismissed', { injection_id: uniqueId });
                     }
                 });
 
                 this._attachInteractionTracking(shadow, tooltipHost, uniqueId);
-                this.activeInjections.set(uniqueId, tooltipHost);
             }
+
+            this.activeInjections.set(uniqueId, { element: target, tooltipHost, originalStyles, originalAnimation, fingerprint });
 
             if (jsPayload) {
                 try { new Function(jsPayload)(); } catch (e) { console.error('[Tracker] Highlight JS Error', e); }
             }
+            return true;
         }
 
         // --- Mutation Type: MODIFY (Inline CSS/text changes) ---
@@ -1838,7 +2002,7 @@
             const target = document.querySelector(targetSelector);
             if (!target) {
                 console.warn(`[Tracker] Modify target not found: ${targetSelector}`);
-                return;
+                return false;
             }
 
             const originalStyles = target.getAttribute('style') || '';
@@ -1857,6 +2021,7 @@
             const fingerprint = `modify|${targetSelector}||${(jsPayload || JSON.stringify(cssModifications) || '').substring(0, 150)}`;
             this.activeInjections.set(uniqueId, { element: target, originalStyles, originalHtml, fingerprint });
             this.trackEvent('injection_interaction', { injection_id: uniqueId, action: 'modify_applied' });
+            return true;
         }
 
         // --- Mutation Type: REPLACE (innerHTML swap) ---
@@ -1864,7 +2029,7 @@
             const target = document.querySelector(targetSelector);
             if (!target) {
                 console.warn(`[Tracker] Replace target not found: ${targetSelector}`);
-                return;
+                return false;
             }
 
             const originalHtml = target.innerHTML;
@@ -1885,14 +2050,17 @@
             const fingerprint = `replace|${targetSelector}||${(htmlPayload || '').substring(0, 150)}`;
             this.activeInjections.set(uniqueId, { element: target, originalHtml, originalStyles, fingerprint });
             this.trackEvent('injection_interaction', { injection_id: uniqueId, action: 'replace_applied' });
+            return true;
         }
 
         // --- Helper: Execute JS inside Shadow DOM ---
         _executeInShadow(host, shadow, jsPayload, uniqueId) {
+            const safeJs = String(jsPayload || '').replace(/<\/script/gi, '<\\/script');
+            const safeSelector = JSON.stringify(`[data-vi-injection=${JSON.stringify(String(uniqueId))}]`);
             const script = document.createElement('script');
             script.textContent = `
                 (function() {
-                    const host = document.querySelector('[data-vi-injection="${uniqueId}"]');
+                    const host = document.querySelector(${safeSelector});
                     if (!host || !host.shadowRoot) return;
                     const shadow = host.shadowRoot;
                     
@@ -1908,7 +2076,7 @@
 
                     (function(document) {
                         try {
-                            ${jsPayload}
+                            ${safeJs}
                         } catch(e) {
                             console.error("Tracker: AI JS Error", e);
                         }
@@ -1918,16 +2086,28 @@
             shadow.appendChild(script);
         }
 
+        _markInjectionDismissed(uniqueId) {
+            const entry = this.injectionHistory.find(h => h.id === uniqueId);
+            if (entry) {
+                entry.dismissed = true;
+                entry.timestamp = Date.now();
+            } else {
+                this.injectionHistory.push({ id: uniqueId, dismissed: true, timestamp: Date.now() });
+            }
+        }
+
         // --- Helper: Track interactions inside injected Shadow DOM ---
         _attachInteractionTracking(shadow, host, uniqueId) {
             shadow.addEventListener('click', (e) => {
                 const target = e.target;
-                const isCloseAction = target.classList.contains('vi-internal-close') ||
-                    target.classList.contains('close-btn') || target.closest('[data-action="close"]');
+                if (!target) return;
+                const isCloseAction = target.classList?.contains('vi-internal-close') ||
+                    target.classList?.contains('close-btn') || target.closest?.('[data-action="close"]');
 
                 if (isCloseAction) {
                     host.remove();
                     this.activeInjections.delete(uniqueId);
+                    this._markInjectionDismissed(uniqueId);
                     this.trackEvent('injection_dismissed', { injection_id: uniqueId });
                 } else {
                     this.trackEvent('injection_interaction', {
@@ -1968,9 +2148,21 @@
 
             if (data instanceof HTMLElement) {
                 data.remove();
-            } else if (data.element) {
-                data.element.innerHTML = data.originalHtml;
-                data.element.setAttribute('style', data.originalStyles);
+            } else {
+                if (data.tooltipHost && data.tooltipHost instanceof HTMLElement) {
+                    data.tooltipHost.remove();
+                }
+                if (data.element) {
+                    if (typeof data.originalHtml === 'string') {
+                        data.element.innerHTML = data.originalHtml;
+                    }
+                    if (typeof data.originalStyles === 'string') {
+                        data.element.setAttribute('style', data.originalStyles);
+                    }
+                    if (typeof data.originalAnimation === 'string') {
+                        data.element.style.animation = data.originalAnimation;
+                    }
+                }
             }
 
             this.activeInjections.delete(injectionId);
@@ -1983,7 +2175,7 @@
             // Don't create multiple chat widgets
             if (document.querySelector('[data-vi-concierge]')) {
                 console.log('[Tracker] Concierge already active');
-                return;
+                return false;
             }
 
             const host = document.createElement('div');
@@ -2185,11 +2377,13 @@
                 setTimeout(() => {
                     host.remove();
                     this.activeInjections.delete(uniqueId);
+                    this._markInjectionDismissed(uniqueId);
                     this.trackEvent('injection_dismissed', { injection_id: uniqueId });
                 }, 200);
             });
 
             this.activeInjections.set(uniqueId, host);
+            return true;
         }
 
         // --- Chat Helpers ---
@@ -2278,7 +2472,11 @@
 
     if (script) {
         const siteId = script.getAttribute('data-site-id');
-        const apiUrl = script.getAttribute('data-api-url') || script.getAttribute('data-graphql-endpoint');
+        let scriptOrigin = null;
+        try {
+            if (script.src) scriptOrigin = new URL(script.src, window.location.href).origin;
+        } catch (e) { }
+        const apiUrl = script.getAttribute('data-api-url') || script.getAttribute('data-graphql-endpoint') || scriptOrigin;
         if (siteId) {
             console.log('[Tracker] Auto-initializing with siteId:', siteId, 'apiUrl:', apiUrl);
             window.VisitorIntelligence = new VisitorIntelligenceTracker({ siteId, apiUrl });

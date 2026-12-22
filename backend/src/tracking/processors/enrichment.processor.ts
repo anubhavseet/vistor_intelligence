@@ -6,6 +6,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { VisitorSession, VisitorSessionDocument } from '../../common/schemas/visitor-session.schema';
 import { EnrichmentService } from '../../enrichment/enrichment.service';
+import { SitesService } from '../../sites/sites.service';
 
 /**
  * Enrichment Processor
@@ -21,6 +22,7 @@ export class EnrichmentProcessor {
     @InjectModel(VisitorSession.name)
     private visitorSessionModel: Model<VisitorSessionDocument>,
     private enrichmentService: EnrichmentService,
+    private sitesService: SitesService,
   ) { }
 
   @Process()
@@ -31,6 +33,18 @@ export class EnrichmentProcessor {
       const session = await this.visitorSessionModel.findById(sessionId);
       if (!session) {
         this.logger.warn(`Session ${sessionId} not found for enrichment`);
+        return;
+      }
+
+      // Enforce site settings before performing GeoIP or external IP enrichment
+      try {
+        const site = await this.sitesService.getSiteBySiteId(session.siteId);
+        if (!site || site.isDeleted || !site.isActive || site.settings?.enableTracking === false || site.settings?.enableGeoLocation === false) {
+          this.logger.log(`Skipping enrichment for session ${sessionId} (disabled by site settings)`);
+          return;
+        }
+      } catch (e) {
+        this.logger.warn(`Skipping enrichment for session ${sessionId}: unable to load site ${session.siteId}`);
         return;
       }
 
