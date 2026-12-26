@@ -77,7 +77,7 @@ export class AnalyticsService {
     // 3. Geo Stats
     const geoPipeline = [
       matchStage,
-      { $match: { 'geo.country': { $ne: null } } },
+      { $match: { 'geo.country': { $nin: [null, ''] } } },
       {
         $group: {
           _id: '$geo.country',
@@ -132,7 +132,13 @@ export class AnalyticsService {
     // 6. Heatmap Points (Individual Points)
     const heatPipeline = [
       matchStage,
-      { $match: { 'geo.lat': { $ne: null } } },
+      {
+        $match: {
+          'geo.lat': { $type: 'number' },
+          'geo.lng': { $type: 'number' },
+          $nor: [{ 'geo.lat': 0, 'geo.lng': 0 }],
+        },
+      },
       {
         $project: {
           lat: '$geo.lat',
@@ -158,13 +164,16 @@ export class AnalyticsService {
     // 7. City Stats
     const cityPipeline = [
       matchStage,
-      { $match: { 'geo.city': { $ne: null } } },
+      { $match: { 'geo.city': { $nin: [null, ''] } } },
       {
         $group: {
-          _id: { city: '$geo.city', country: '$geo.country' },
+          _id: {
+            city: '$geo.city',
+            country: { $ifNull: ['$geo.country', 'Unknown'] },
+          },
           count: { $sum: 1 },
-          lat: { $first: '$geo.lat' },
-          lng: { $first: '$geo.lng' }
+          lat: { $first: { $ifNull: ['$geo.lat', 0] } },
+          lng: { $first: { $ifNull: ['$geo.lng', 0] } },
         }
       },
       { $sort: { count: -1 } },
@@ -674,7 +683,7 @@ export class AnalyticsService {
       {
         $group: {
           _id: {
-            deviceType: { $ifNull: ['$deviceType', 'desktop'] },
+            deviceType: { $ifNull: ['$deviceType', 'Unknown'] },
             browser: { $ifNull: ['$browser', 'Unknown'] },
           },
           visitors: { $sum: 1 },

@@ -2,50 +2,68 @@
 export interface UserAgentInfo {
     browser: string;
     os: string;
-    deviceType: 'Desktop' | 'Mobile' | 'Tablet';
+    deviceType: 'Desktop' | 'Mobile' | 'Tablet' | 'Bot';
 }
 
 export function parseUserAgent(userAgent: string): UserAgentInfo {
+    if (!userAgent || typeof userAgent !== 'string') {
+        return { browser: 'Unknown', os: 'Unknown', deviceType: 'Desktop' };
+    }
+
     const ua = userAgent.toLowerCase();
 
     // Device Type
-    let deviceType: 'Desktop' | 'Mobile' | 'Tablet' = 'Desktop';
-    if (/(tablet|ipad|playbook|silk)|(android(?!.*mobi))/i.test(ua)) {
+    let deviceType: 'Desktop' | 'Mobile' | 'Tablet' | 'Bot' = 'Desktop';
+    if (/(bot|crawler|spider|slurp|headlesschrome|lighthouse|pingdom|uptime)/i.test(ua)) {
+        deviceType = 'Bot';
+    } else if (/(tablet|ipad|playbook|silk)|(android(?!.*mobi))/i.test(ua)) {
         deviceType = 'Tablet';
-    } else if (/Mobile|iP(hone|od)|Android|BlackBerry|IEMobile|Kindle|Silk-Accelerated|(hpw|web)OS|Opera M(obi|ini)/i.test(ua)) {
+    } else if (/(mobile|iphone|ipod|android|blackberry|iemobile|kindle|silk-accelerated|(hpw|web)os|opera m(obi|ini))/i.test(ua)) {
         deviceType = 'Mobile';
     }
 
-    // Browser
+    // Browser (order matters: Edge/Opera/Brave/Samsung/etc. include "Chrome" & "Safari")
     let browser = 'Unknown';
-    if (ua.indexOf('firefox') > -1) {
-        browser = 'Firefox';
-    } else if (ua.indexOf('samsung') > -1) {
-        browser = 'Samsung Internet';
-    } else if (ua.indexOf('opera') > -1 || ua.indexOf('opr') > -1) {
-        browser = 'Opera';
-    } else if (ua.indexOf('trident') > -1) {
-        browser = 'Internet Explorer';
-    } else if (ua.indexOf('edge') > -1) {
+    if (/edg(a|ios)?\//.test(ua) || ua.includes('edge/')) {
         browser = 'Edge';
-    } else if (ua.indexOf('chrome') > -1) {
+    } else if (ua.includes('opr/') || ua.includes('opera')) {
+        browser = 'Opera';
+    } else if (ua.includes('samsungbrowser')) {
+        browser = 'Samsung Internet';
+    } else if (ua.includes('ucbrowser')) {
+        browser = 'UC Browser';
+    } else if (ua.includes('vivaldi')) {
+        browser = 'Vivaldi';
+    } else if (ua.includes('brave')) {
+        browser = 'Brave';
+    } else if (ua.includes('duckduckgo')) {
+        browser = 'DuckDuckGo';
+    } else if (ua.includes('firefox') || ua.includes('fxios')) {
+        browser = 'Firefox';
+    } else if (ua.includes('trident') || ua.includes('msie')) {
+        browser = 'Internet Explorer';
+    } else if (ua.includes('crios') || ua.includes('chrome')) {
         browser = 'Chrome';
-    } else if (ua.indexOf('safari') > -1) {
+    } else if (ua.includes('safari')) {
         browser = 'Safari';
+    } else if (deviceType === 'Bot') {
+        browser = 'Bot';
     }
 
-    // OS
+    // OS (order matters: Android UA includes "Linux"; iOS UA includes "like Mac OS X")
     let os = 'Unknown';
-    if (ua.indexOf('win') > -1) {
-        os = 'Windows';
-    } else if (ua.indexOf('mac') > -1) {
-        os = 'MacOS';
-    } else if (ua.indexOf('linux') > -1) {
-        os = 'Linux';
-    } else if (ua.indexOf('android') > -1) {
+    if (ua.includes('android')) {
         os = 'Android';
-    } else if (ua.indexOf('ios') > -1 || ua.indexOf('iphone') > -1 || ua.indexOf('ipad') > -1) {
+    } else if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('ipod') || ua.includes('cpu os') || ua.includes('ios')) {
         os = 'iOS';
+    } else if (ua.includes('cros')) {
+        os = 'ChromeOS';
+    } else if (ua.includes('windows') || ua.includes('win32') || ua.includes('win64')) {
+        os = 'Windows';
+    } else if (ua.includes('mac os x') || ua.includes('macintosh') || ua.includes('darwin')) {
+        os = 'MacOS';
+    } else if (ua.includes('linux') || ua.includes('x11')) {
+        os = 'Linux';
     }
 
     return { browser, os, deviceType };

@@ -9,6 +9,7 @@ import { AdminAlertType } from '../analytics/dto/cohort.types';
 import { GeminiService } from '../ai-generation/gemini.service';
 import { QdrantService } from '../qdrant/qdrant.service';
 import { SitesService } from '../sites/sites.service';
+import { extractClientIP } from '../common/utils/ip.util';
 
 /**
  * GraphQL WebSocket Resolver for real-time tracking
@@ -106,30 +107,22 @@ export class WebSocketTrackingResolver {
                 }
             }
 
-            // Get or create session
-            let session = await this.sessionManager.getSession(sessionId);
+            const requestIp = this.getClientIP(context?.req);
+            const requestUserAgent =
+                (data && data.userAgent) || context?.req?.headers?.['user-agent'] || '';
+
+            // Get or create session (reuse canonical sessionId when deduplicated)
+            let effectiveSessionId = sessionId;
+            let session = await this.sessionManager.getSession(effectiveSessionId);
             if (!session) {
-                const ipAddress = this.getClientIP(context.req);
-                let userAgent = context.req?.headers?.['user-agent'] || '';
+                const ipAddress = requestIp;
+                const userAgent = requestUserAgent;
 
-                // Prefer userAgent from payload if available (sent by socketTracker)
-                if (data && data.userAgent) {
-                    userAgent = data.userAgent;
-                }
-
-                // Initialize new session (Redis)
-                await this.sessionManager.initSession(sessionId, siteId, {
-                    socketId: context.req?.headers?.['x-socket-id'] || 'http-fallback',
-                    ipAddress,
-                    userAgent,
-                });
-
-                // Initialize Persistent Session (MongoDB)
-                // Try to extract metadata from data if possible (e.g. from pageview or signals)
+                // Initialize Persistent Session (MongoDB) first to resolve canonical sessionId
                 let metadata = null;
                 if (data && data.metadata) metadata = data.metadata;
 
-                await this.streamProcessor.initPersistentSession(
+                effectiveSessionId = await this.streamProcessor.initPersistentSession(
                     sessionId,
                     siteId,
                     ipAddress,
@@ -138,12 +131,21 @@ export class WebSocketTrackingResolver {
                     enableGeoLocation,
                 );
 
-                session = await this.sessionManager.getSession(sessionId);
+                // Initialize or retrieve Redis session under the canonical sessionId
+                session = await this.sessionManager.getSession(effectiveSessionId);
+                if (!session) {
+                    await this.sessionManager.initSession(effectiveSessionId, siteId, {
+                        socketId: context?.req?.headers?.['x-socket-id'] || 'http-fallback',
+                        ipAddress,
+                        userAgent,
+                    });
+                    session = await this.sessionManager.getSession(effectiveSessionId);
+                }
             }
 
             // Process event through stream processor
             await this.streamProcessor.processEvent({
-                sessionId,
+                sessionId: effectiveSessionId,
                 eventType,
                 data,
                 timestamp: timestamp || Date.now(),
@@ -155,7 +157,7 @@ export class WebSocketTrackingResolver {
             let uiPayload = null;
 
             if (this.shouldUpdateIntent(eventType)) {
-                const intentResult = await this.updateIntentScore(sessionId, eventType, data);
+                const intentResult = await this.updateIntentScore(effectiveSessionId, eventType, data);
                 intentScore = intentResult.score;
 
                 // Only propagate server-side UI payload for concierge chat when UI injection is enabled
@@ -165,7 +167,7 @@ export class WebSocketTrackingResolver {
 
                 // Phase 2: Accumulate interest profile on every signals_batch
                 if (eventType === 'signals_batch' && data) {
-                    await this.sessionManager.updateInterestProfile(sessionId, {
+                    await this.sessionManager.updateInterestProfile(effectiveSessionId, {
                         url: data.url,
                         text_selections: data.text_selections,
                         copy_text: data.copy_text,
@@ -176,7 +178,7 @@ export class WebSocketTrackingResolver {
                 // Publish intent update to subscriptions
                 await this.pubSub.publish('intentUpdate', {
                     intentUpdate: {
-                        sessionId,
+                        sessionId: effectiveSessionId,
                         score: intentScore,
                         category: intentResult.category,
                         timestamp: Date.now(),
@@ -186,9 +188,9 @@ export class WebSocketTrackingResolver {
                 // If server-side UI payload generated (concierge only), publish it
                 if (uiPayload) {
                     const payloadString = typeof uiPayload === 'string' ? uiPayload : JSON.stringify(uiPayload);
-                    await this.pubSub.publish(`uiInjection:${sessionId}`, {
+                    await this.pubSub.publish(`uiInjection:${effectiveSessionId}`, {
                         uiInjection: {
-                            sessionId,
+                            sessionId: effectiveSessionId,
                             payload: payloadString,
                             timestamp: Date.now(),
                         },
@@ -197,7 +199,7 @@ export class WebSocketTrackingResolver {
                     // Record injection in session history
                     const parsedPayload = typeof uiPayload === 'string' ? JSON.parse(uiPayload) : uiPayload;
                     if (parsedPayload.id) {
-                        await this.sessionManager.addInjectionRecord(sessionId, {
+                        await this.sessionManager.addInjectionRecord(effectiveSessionId, {
                             id: parsedPayload.id,
                             type: parsedPayload.type || 'inject',
                             intent: parsedPayload.intent || 'general',
@@ -205,7 +207,7 @@ export class WebSocketTrackingResolver {
                         });
                         // Persist as an active injection so page-load restoration can query it
                         if (parsedPayload.injection_target_selector || parsedPayload.targetSelector) {
-                            await this.sessionManager.persistActiveInjection(sessionId, {
+                            await this.sessionManager.persistActiveInjection(effectiveSessionId, {
                                 id: parsedPayload.id,
                                 intent: parsedPayload.intent || 'general',
                                 targetSelector: parsedPayload.injection_target_selector || parsedPayload.targetSelector || 'body',
@@ -219,33 +221,40 @@ export class WebSocketTrackingResolver {
                 }
 
                 // Auto-trigger VIP alert when score crosses 70 threshold
-                const freshSession = await this.sessionManager.getSession(sessionId);
+                const freshSession = await this.sessionManager.getSession(effectiveSessionId);
                 if (
                     intentResult.score >= 70 &&
                     previousScore < 70 &&
                     !freshSession?.vipAlertSent
                 ) {
-                    await this.publishVIPAlert(siteId, sessionId, intentResult.score);
-                    await this.sessionManager.updateSession(sessionId, { vipAlertSent: true });
-                    this.logger.log(`🌟 VIP alert fired for session ${sessionId} (score: ${intentResult.score})`);
+                    await this.publishVIPAlert(siteId, effectiveSessionId, intentResult.score);
+                    await this.sessionManager.updateSession(effectiveSessionId, { vipAlertSent: true });
+                    this.logger.log(`🌟 VIP alert fired for session ${effectiveSessionId} (score: ${intentResult.score})`);
                 }
 
                 // Persist intent score + session metrics to MongoDB VisitorSession
+                const backfillContext = {
+                    ipAddress: requestIp !== '0.0.0.0' ? requestIp : session?.ipAddress,
+                    userAgent: requestUserAgent || session?.userAgent,
+                    metadata: data?.metadata,
+                };
                 if (eventType === 'signals_batch') {
                     await this.streamProcessor.updatePersistentSession(
                         siteId,
-                        sessionId,
+                        effectiveSessionId,
                         data,
                         { score: intentResult.score, category: intentResult.category },
                         enableGeoLocation,
+                        backfillContext,
                     );
                 } else {
                     await this.streamProcessor.updatePersistentSession(
                         siteId,
-                        sessionId,
+                        effectiveSessionId,
                         { url: data?.url },
                         { score: intentResult.score, category: intentResult.category },
                         enableGeoLocation,
+                        backfillContext,
                     );
                 }
             }
@@ -253,30 +262,30 @@ export class WebSocketTrackingResolver {
             // Handle injection lifecycle events (Phase 5)
             if (eventType === 'injection_interaction') {
                 if (data?.injection_id) {
-                    await this.sessionManager.updateInjectionRecord(sessionId, data.injection_id, { interacted: true });
+                    await this.sessionManager.updateInjectionRecord(effectiveSessionId, data.injection_id, { interacted: true });
                     // Escalate engagement stage on positive interaction
-                    const currentSession = await this.sessionManager.getSession(sessionId);
+                    const currentSession = await this.sessionManager.getSession(effectiveSessionId);
                     const currentStage = currentSession?.engagementStage || 0;
                     if (currentStage < 3) {
-                        await this.sessionManager.updateEngagementStage(sessionId, currentStage + 1);
+                        await this.sessionManager.updateEngagementStage(effectiveSessionId, currentStage + 1);
                     }
                 }
             } else if (eventType === 'injection_dismissed') {
                 if (data?.injection_id) {
-                    await this.sessionManager.updateInjectionRecord(sessionId, data.injection_id, { dismissed: true });
+                    await this.sessionManager.updateInjectionRecord(effectiveSessionId, data.injection_id, { dismissed: true });
                     // Remove from active injections so it won't be offered again on page load
-                    await this.sessionManager.removeActiveInjection(sessionId, data.injection_id);
+                    await this.sessionManager.removeActiveInjection(effectiveSessionId, data.injection_id);
                 }
             } else if (eventType === 'conversion') {
                 if (data?.lastInjectionId) {
-                    await this.sessionManager.updateInjectionRecord(sessionId, data.lastInjectionId, { converted: true });
+                    await this.sessionManager.updateInjectionRecord(effectiveSessionId, data.lastInjectionId, { converted: true });
                 }
             }
 
             // Publish live session update for admin dashboard
             await this.pubSub.publish(`liveSession:${siteId}`, {
                 liveSessionUpdate: {
-                    sessionId,
+                    sessionId: effectiveSessionId,
                     siteId,
                     eventType,
                     intentScore,
@@ -287,7 +296,7 @@ export class WebSocketTrackingResolver {
 
             return {
                 success: true,
-                sessionId,
+                sessionId: effectiveSessionId,
                 intentScore,
                 uiPayload: uiPayload ? (typeof uiPayload === 'string' ? uiPayload : JSON.stringify(uiPayload)) : null,
             };
@@ -456,19 +465,7 @@ export class WebSocketTrackingResolver {
     }
 
     private getClientIP(req: any): string {
-        if (!req) return '0.0.0.0';
-
-        // Check for common proxy headers
-        const forwardedFor = req.headers?.['x-forwarded-for'];
-        let ipAddress = forwardedFor || req.socket?.remoteAddress || '0.0.0.0';
-
-        if (Array.isArray(ipAddress)) {
-            ipAddress = ipAddress[0];
-        } else if (typeof ipAddress === 'string' && ipAddress.includes(',')) {
-            ipAddress = ipAddress.split(',')[0].trim();
-        }
-
-        return ipAddress;
+        return extractClientIP(req);
     }
 
     /**

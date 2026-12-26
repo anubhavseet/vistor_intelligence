@@ -21,14 +21,20 @@ export class AccountsService {
   async findOrCreateAccount(
     siteId: string,
     organizationName: string,
-    domain: string,
+    domain: string | undefined,
     ipHash: string,
   ): Promise<Account> {
-    // Try to find existing account by domain or organization
-    let account = await this.accountModel.findOne({
-      siteId,
-      $or: [{ domain }, { organizationName }],
-    });
+    const cleanOrg = organizationName?.trim();
+    const cleanDomain = domain?.trim().toLowerCase() || undefined;
+
+    // Only include domain in $or when a real domain is known (avoids matching domain: undefined)
+    const matchConditions: any[] = [];
+    if (cleanDomain) matchConditions.push({ domain: cleanDomain });
+    if (cleanOrg) matchConditions.push({ organizationName: cleanOrg });
+
+    let account = matchConditions.length > 0
+      ? await this.accountModel.findOne({ siteId, $or: matchConditions })
+      : null;
 
     if (!account) {
       // Create new account
@@ -36,9 +42,9 @@ export class AccountsService {
       account = await this.accountModel.create({
         accountId,
         siteId,
-        organizationName,
-        domain,
-        ipHashes: [ipHash],
+        organizationName: cleanOrg,
+        ...(cleanDomain ? { domain: cleanDomain } : {}),
+        ipHashes: ipHash ? [ipHash] : [],
         firstSeenAt: new Date(),
         lastSeenAt: new Date(),
         totalSessions: 0,
@@ -52,8 +58,11 @@ export class AccountsService {
       });
     } else {
       // Update existing account
-      if (!account.ipHashes.includes(ipHash)) {
+      if (ipHash && !account.ipHashes.includes(ipHash)) {
         account.ipHashes.push(ipHash);
+      }
+      if (!account.domain && cleanDomain) {
+        account.domain = cleanDomain;
       }
       account.lastSeenAt = new Date();
       await account.save();

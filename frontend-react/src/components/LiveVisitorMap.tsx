@@ -20,8 +20,6 @@ const GET_MAP_DATA = gql`
                 lat
                 lng
                 weight
-                weight
-                weight
                 avgIntent
                 referrer
                 startedAt
@@ -548,7 +546,7 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
               <div key={idx} className="flex items-center justify-between p-4 bg-card border rounded-lg shadow-sm hover:bg-muted/50 transition-colors">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary font-bold text-xs">
-                    {city.country.slice(0, 2).toUpperCase()}
+                    {(city.country || '??').slice(0, 2).toUpperCase()}
                   </div>
                   <div>
                     <p className="font-medium">{city.city}</p>

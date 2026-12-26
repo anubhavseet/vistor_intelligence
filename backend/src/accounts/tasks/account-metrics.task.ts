@@ -35,26 +35,27 @@ export class AccountMetricsTask {
     this.logger.log('Starting account metrics update task');
 
     try {
-      // Find sessions with organization but no account link
+      // Find sessions with organization but no account link (covers missing or null accountId)
       const unlinkedSessions = await this.visitorSessionModel.find({
-        organizationName: { $exists: true, $ne: null },
-        accountId: { $exists: false },
-      }).limit(100);
+        organizationName: { $exists: true, $nin: [null, ''] },
+        $or: [{ accountId: { $exists: false } }, { accountId: null }, { accountId: '' }],
+      }).limit(200);
 
       for (const session of unlinkedSessions) {
         if (session.organizationName) {
-          // Extract domain from organization or use a default
-          const domain = this.extractDomain(session.organizationName);
-          
-          if (domain) {
+          const cleanOrg = this.cleanOrganizationName(session.organizationName);
+          const domain = this.extractDomain(cleanOrg || session.organizationName);
+
+          if (cleanOrg) {
             try {
               const account = await this.accountsService.findOrCreateAccount(
                 session.siteId,
-                session.organizationName,
+                cleanOrg,
                 domain,
                 session.ipHash,
               );
-              
+
+              session.organizationName = cleanOrg;
               session.accountId = account.accountId;
               await session.save();
             } catch (error) {
@@ -94,9 +95,13 @@ export class AccountMetricsTask {
     }
   }
 
+  private cleanOrganizationName(organization: string): string {
+    return organization.replace(/^AS\d+\s+/i, '').trim();
+  }
+
   private extractDomain(organization: string): string | undefined {
     // Try to extract domain from org string
     const match = organization.match(/([a-zA-Z0-9-]+\.[a-zA-Z]{2,})/);
-    return match ? match[1] : undefined;
+    return match ? match[1].toLowerCase() : undefined;
   }
 }

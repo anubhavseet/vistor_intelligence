@@ -28,6 +28,8 @@ export class VisitorSession {
       lat: Number,
       lng: Number,
       timezone: String,
+      accuracy: Number,
+      source: String,
     },
   })
   geo?: {
@@ -134,6 +136,7 @@ VisitorSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 // Unique index to prevent duplicate sessions (race condition fix)
 VisitorSessionSchema.index({ sessionId: 1, siteId: 1 }, { unique: true });
 
-// New indexes for analytics
+// New indexes for analytics & active-session deduplication (note: geo is { lat, lng, city, country }, NOT GeoJSON, so do NOT use 2dsphere)
 VisitorSessionSchema.index({ siteId: 1, ipHash: 1, startedAt: 1 });
-VisitorSessionSchema.index({ 'geo': '2dsphere' });
+VisitorSessionSchema.index({ siteId: 1, ipHash: 1, lastActivityAt: -1 });
+VisitorSessionSchema.index({ 'geo.lat': 1, 'geo.lng': 1 });

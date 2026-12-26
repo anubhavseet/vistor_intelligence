@@ -215,11 +215,26 @@
             }
 
             this.wsUrl = wsUrl;
-            this.sessionId = this.getStorage('vi_session_id') || this.generateSessionId();
-            this.userId = this.getStorage('vi_user_id') || `user_${Math.random().toString(36).substr(2, 9)}`;
+            this._sessionKey = 'vi_session_id_' + this.siteId;
+            this._userKey = 'vi_user_id_' + this.siteId;
+            this.sessionId =
+                this.getStorage(this._sessionKey) ||
+                this.getCookie(this._sessionKey) ||
+                this.getStorage('vi_session_id') ||
+                this.getCookie('vi_session_id') ||
+                this.generateSessionId();
+            this.userId =
+                this.getStorage(this._userKey) ||
+                this.getCookie(this._userKey) ||
+                this.getStorage('vi_user_id') ||
+                `user_${Math.random().toString(36).substr(2, 9)}`;
 
-            this.setStorage('vi_session_id', this.sessionId);
+            this._persistSessionId(this.sessionId);
+            this.setStorage(this._userKey, this.userId);
             this.setStorage('vi_user_id', this.userId);
+            this.setCookie(this._userKey, this.userId, 365 * 24 * 60 * 60);
+            this._unsubUI = null;
+            this._unsubIntent = null;
 
             this.client = null; // Initialized after config validates site/domain/settings
             this.isTrackingActive = false;
@@ -306,6 +321,39 @@
 
         setStorage(key, val) {
             try { localStorage.setItem(key, val); } catch (e) { }
+        }
+
+        getCookie(name) {
+            try {
+                const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const match = document.cookie.match(new RegExp('(?:^|; )' + escaped + '=([^;]*)'));
+                return match ? decodeURIComponent(match[1]) : null;
+            } catch (e) { return null; }
+        }
+
+        setCookie(name, val, maxAgeSeconds = 30 * 24 * 60 * 60) {
+            try {
+                const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+                document.cookie = `${name}=${encodeURIComponent(val)}; path=/; max-age=${maxAgeSeconds}; SameSite=Lax${secure}`;
+            } catch (e) { }
+        }
+
+        _persistSessionId(sessionId) {
+            if (!sessionId) return;
+            this.sessionId = sessionId;
+            this.setStorage(this._sessionKey, sessionId);
+            this.setStorage('vi_session_id', sessionId);
+            this.setCookie(this._sessionKey, sessionId, 30 * 24 * 60 * 60);
+            this.setCookie('vi_session_id', sessionId, 30 * 24 * 60 * 60);
+        }
+
+        _syncSessionIdFromServer(serverSessionId) {
+            if (!serverSessionId || serverSessionId === this.sessionId) return;
+            console.log(`[Tracker] Syncing canonical sessionId from server: ${this.sessionId} -> ${serverSessionId}`);
+            this._persistSessionId(serverSessionId);
+            if (this.client && this.isTrackingActive) {
+                this.setupSubscriptions();
+            }
         }
 
         generateSessionId() {
@@ -512,6 +560,15 @@
                         variables: { siteId: this.siteId, apiKey: 'public', input }
                     })
                 });
+                if (res.ok) {
+                    try {
+                        const json = await res.json();
+                        const canonicalId = json?.data?.track?.sessionId;
+                        if (canonicalId) {
+                            this._syncSessionIdFromServer(canonicalId);
+                        }
+                    } catch (_) { }
+                }
                 console.log('[Tracker] Session bootstrapped via HTTP');
                 return res.ok;
             } catch (e) {
@@ -1053,6 +1110,15 @@
 
         // --- Subscriptions ---
         setupSubscriptions() {
+            if (this._unsubUI) {
+                try { this._unsubUI(); } catch (_) { }
+                this._unsubUI = null;
+            }
+            if (this._unsubIntent) {
+                try { this._unsubIntent(); } catch (_) { }
+                this._unsubIntent = null;
+            }
+
             // UI Injection Subscription
             const uiQuery = `
                 subscription UIInjection($sessionId: String!) {
@@ -1063,7 +1129,7 @@
                     }
                 }
             `;
-            this.client.subscribe(uiQuery, { sessionId: this.sessionId }, (data) => {
+            this._unsubUI = this.client.subscribe(uiQuery, { sessionId: this.sessionId }, (data) => {
                 if (data && data.uiInjection && data.uiInjection.payload) {
                     try {
                         const payload = JSON.parse(data.uiInjection.payload);
@@ -1084,7 +1150,7 @@
                         }
                     }
                 `;
-                this.client.subscribe(intentQuery, { sessionId: this.sessionId }, (data) => {
+                this._unsubIntent = this.client.subscribe(intentQuery, { sessionId: this.sessionId }, (data) => {
                     if (data && data.intentUpdate) console.log('[Tracker] Intent:', data.intentUpdate);
                 });
             }
@@ -1136,6 +1202,9 @@
                 }
             `;
             const result = await this.client.execute(mutation, { input: event });
+            if (result && result.trackEvent && result.trackEvent.sessionId) {
+                this._syncSessionIdFromServer(result.trackEvent.sessionId);
+            }
             // Handle UI injection from mutation response (in addition to subscription)
             if (result && result.trackEvent && result.trackEvent.uiPayload) {
                 try {
@@ -2478,8 +2547,12 @@
         } catch (e) { }
         const apiUrl = script.getAttribute('data-api-url') || script.getAttribute('data-graphql-endpoint') || scriptOrigin;
         if (siteId) {
-            console.log('[Tracker] Auto-initializing with siteId:', siteId, 'apiUrl:', apiUrl);
-            window.VisitorIntelligence = new VisitorIntelligenceTracker({ siteId, apiUrl });
+            if (window.VisitorIntelligence && window.VisitorIntelligence.siteId === siteId) {
+                console.log('[Tracker] Already initialized for siteId:', siteId, 'skipping duplicate init.');
+            } else {
+                console.log('[Tracker] Auto-initializing with siteId:', siteId, 'apiUrl:', apiUrl);
+                window.VisitorIntelligence = new VisitorIntelligenceTracker({ siteId, apiUrl });
+            }
         }
     } else {
         console.warn('[Tracker] Could not find script element for auto-initialization. Use manual init: new VisitorIntelligenceTracker({ siteId, apiUrl })');

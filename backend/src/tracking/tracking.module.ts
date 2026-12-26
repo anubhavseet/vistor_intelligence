@@ -32,6 +32,6 @@ import { EnrichmentProcessor } from './processors/enrichment.processor';
   ],
   controllers: [TrackingController],
   providers: [TrackingService, TrackingResolver, EnrichmentProcessor],
-  exports: [TrackingService],
+  exports: [TrackingService, EnrichmentProcessor],
 })
 export class TrackingModule { }

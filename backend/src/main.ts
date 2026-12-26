@@ -1,12 +1,16 @@
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true, // Needed for Razorpay webhook signature verification
   });
+
+  // Trust upstream reverse proxy headers (Nginx, ALB, Cloudflare) for client IP resolution
+  app.set('trust proxy', true);
 
   const configService = app.get(ConfigService);
 

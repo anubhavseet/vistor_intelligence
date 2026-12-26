@@ -76,6 +76,23 @@ export const AttributionAnalytics: React.FC<AttributionAnalyticsProps> = ({ site
         return acc;
     }, {});
 
+    // Aggregate browser stats across device types so browsers aren't duplicated
+    const browserStats = Object.entries(
+        devices.reduce((acc: Record<string, { count: number; intentSum: number }>, d: DeviceData) => {
+            const name = d.browser || 'Unknown';
+            if (!acc[name]) acc[name] = { count: 0, intentSum: 0 };
+            acc[name].count += d.visitors;
+            acc[name].intentSum += d.visitors * d.avgIntentScore;
+            return acc;
+        }, {})
+    )
+        .map(([browser, stat]) => ({
+            browser,
+            visitors: stat.count,
+            avgIntentScore: stat.count > 0 ? stat.intentSum / stat.count : 0,
+        }))
+        .sort((a, b) => b.visitors - a.visitors);
+
     const totalv = Object.values(deviceTypeStats).reduce((sum: number, d: any) => sum + d.count, 0) as number;
 
     const getDeviceIcon = (type: string) => {
@@ -218,7 +235,7 @@ export const AttributionAnalytics: React.FC<AttributionAnalyticsProps> = ({ site
                         Top Browsers
                     </h3>
                     <div className="space-y-3">
-                        {devices.slice(0, 5).map((d: DeviceData, i: number) => (
+                        {browserStats.slice(0, 5).map((d, i: number) => (
                             <div key={i} className="flex items-center justify-between p-3 bg-muted/20 rounded-lg">
                                 <span className="text-sm font-medium">{d.browser}</span>
                                 <div className="flex items-center gap-4 text-sm">

@@ -48,13 +48,20 @@ import { SubscriptionModule } from './subscription/subscription.module';
       subscriptions: {
         'graphql-ws': true,
       },
-      context: ({ req, connection }) => {
-        // For subscriptions, connection context is used
-        if (connection) {
-          return connection.context;
+      context: (ctx: any) => {
+        // graphql-ws passes { extra: { request }, connectionParams }
+        if (ctx?.extra?.request) {
+          return {
+            req: ctx.extra.request,
+            connectionParams: ctx.connectionParams,
+          };
         }
-        // For queries/mutations, request context is used
-        return { req };
+        // Legacy subscriptions-transport-ws compatibility
+        if (ctx?.connection) {
+          return ctx.connection.context;
+        }
+        // Standard HTTP queries/mutations
+        return { req: ctx?.req };
       },
     }),
 
@@ -67,9 +74,9 @@ import { SubscriptionModule } from './subscription/subscription.module';
     // BullMQ for background jobs
     BullModule.forRoot({
       redis: {
-
         host: process.env.REDIS_HOST || 'localhost',
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
+        ...(process.env.REDIS_PASSWORD ? { password: process.env.REDIS_PASSWORD } : {}),
       },
     }),
 

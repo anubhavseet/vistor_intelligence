@@ -9,7 +9,9 @@ import { InjectQueue } from '@nestjs/bull';
 import { Queue } from 'bull';
 import { hashIP } from '../common/utils/crypto.util';
 import { parseUserAgent } from '../common/utils/user-agent.util';
+import { normalizeIP, isPrivateOrReservedIP } from '../common/utils/ip.util';
 import { EnrichmentService } from '../enrichment/enrichment.service';
+import { EnrichmentProcessor } from '../tracking/processors/enrichment.processor';
 import * as geoip from 'geoip-lite';
 import { PubSub } from 'graphql-subscriptions';
 import { AdminAlertType } from '../analytics/dto/cohort.types';
@@ -28,6 +30,7 @@ export interface StreamEvent {
 @Injectable()
 export class StreamProcessingService {
     private readonly logger = new Logger(StreamProcessingService.name);
+    private readonly sessionDedupWindowMs = 30 * 60 * 1000; // 30 minutes
 
     constructor(
         private sessionManager: SessionManagerService,
@@ -39,11 +42,48 @@ export class StreamProcessingService {
         private visitorSessionModel: Model<VisitorSessionDocument>,
         @InjectQueue('enrichment') private enrichmentQueue: Queue,
         private enrichmentService: EnrichmentService,
+        private enrichmentProcessor: EnrichmentProcessor,
         @Inject('PUB_SUB') private pubSub: PubSub,
     ) { }
 
+    private lookupLocalGeo(rawIp?: string) {
+        const ip = normalizeIP(rawIp);
+        if (!ip || isPrivateOrReservedIP(ip)) return undefined;
+        const geo = geoip.lookup(ip);
+        if (!geo) return undefined;
+        return {
+            country: geo.country ? String(geo.country).toUpperCase() : undefined,
+            region: geo.region || undefined,
+            city: geo.city || undefined,
+            lat: Array.isArray(geo.ll) ? geo.ll[0] : undefined,
+            lng: Array.isArray(geo.ll) ? geo.ll[1] : undefined,
+            timezone: geo.timezone || undefined,
+            source: 'ip' as const,
+        };
+    }
+
+    private async enqueueEnrichment(sessionObjectId: string, rawIp?: string): Promise<void> {
+        const ip = normalizeIP(rawIp);
+        if (!ip || isPrivateOrReservedIP(ip)) return;
+        try {
+            await this.enrichmentQueue.add({
+                sessionId: sessionObjectId,
+                ipAddress: ip,
+            });
+        } catch (err: any) {
+            this.logger.warn(
+                `Enrichment queue unavailable for session ${sessionObjectId}, running inline fallback: ${err?.message || err}`,
+            );
+            void this.enrichmentProcessor.enrichSessionById(sessionObjectId, ip).catch((fallbackErr) => {
+                this.logger.error(`Inline enrichment fallback failed for ${sessionObjectId}: ${fallbackErr?.message || fallbackErr}`);
+            });
+        }
+    }
+
     /**
-     * Initialize persistent session in MongoDB (Parity with REST TrackingService)
+     * Initialize persistent session in MongoDB (Parity with REST TrackingService).
+     * Returns the canonical sessionId (reuses an active recent session from the same
+     * IP + User-Agent within 30 minutes to prevent duplicate sessions in the same browser).
      */
     async initPersistentSession(
         sessionId: string,
@@ -52,27 +92,52 @@ export class StreamProcessingService {
         userAgent: string,
         metadata?: any,
         enableGeoLocation: boolean = true,
-    ): Promise<void> {
-        const ipHash = hashIP(ipAddress || '0.0.0.0');
+    ): Promise<string> {
+        const normalizedIp = normalizeIP(ipAddress) || '0.0.0.0';
+        const ipHash = hashIP(normalizedIp);
         const uaInfo = parseUserAgent(userAgent || '');
+        const initialGeo = enableGeoLocation ? this.lookupLocalGeo(normalizedIp) : undefined;
 
-        let initialGeo: any = undefined;
-        if (enableGeoLocation && ipAddress && ipAddress !== '0.0.0.0') {
-            const geo = geoip.lookup(ipAddress);
-            if (geo) {
-                initialGeo = {
-                    country: geo.country,
-                    region: geo.region,
-                    city: geo.city,
-                    lat: geo.ll ? geo.ll[0] : 0,
-                    lng: geo.ll ? geo.ll[1] : 0,
-                    timezone: geo.timezone,
-                    source: 'ip',
-                };
-            }
+        // First check exact sessionId match
+        let existing = await this.visitorSessionModel.findOne({ sessionId, siteId });
+
+        // If missing, reuse an active recent session for the same browser (siteId + ipHash + userAgent)
+        if (!existing && userAgent && !isPrivateOrReservedIP(normalizedIp)) {
+            const cutoff = new Date(Date.now() - this.sessionDedupWindowMs);
+            existing = await this.visitorSessionModel
+                .findOne({
+                    siteId,
+                    ipHash,
+                    userAgent,
+                    isActive: true,
+                    lastActivityAt: { $gte: cutoff },
+                })
+                .sort({ lastActivityAt: -1 });
         }
 
-        const result = await this.visitorSessionModel.findOneAndUpdate(
+        if (existing) {
+            existing.lastActivityAt = new Date();
+            if (userAgent && (!existing.userAgent || !existing.browser || existing.browser === 'Unknown' || !existing.os || existing.os === 'Unknown')) {
+                if (!existing.userAgent) existing.userAgent = userAgent;
+                if (!existing.deviceType || existing.deviceType === 'Unknown') existing.deviceType = uaInfo.deviceType;
+                if (!existing.browser || existing.browser === 'Unknown') existing.browser = uaInfo.browser;
+                if (!existing.os || existing.os === 'Unknown') existing.os = uaInfo.os;
+            }
+            if (enableGeoLocation && !isPrivateOrReservedIP(normalizedIp)) {
+                const missingGeo = !existing.geo || (!existing.geo.country && typeof existing.geo.lat !== 'number');
+                if (missingGeo && initialGeo) {
+                    existing.geo = initialGeo;
+                    existing.markModified('geo');
+                }
+                if (missingGeo || !existing.organizationName) {
+                    await this.enqueueEnrichment(existing._id.toString(), normalizedIp);
+                }
+            }
+            await existing.save();
+            return existing.sessionId;
+        }
+
+        const sessionDoc = await this.visitorSessionModel.findOneAndUpdate(
             { sessionId, siteId },
             {
                 $setOnInsert: {
@@ -98,15 +163,14 @@ export class StreamProcessingService {
                     pagesVisited: [],
                 },
             },
-            { upsert: true, new: true, rawResult: true },
+            { upsert: true, new: true },
         );
 
-        if (result && enableGeoLocation) {
-            await this.enrichmentQueue.add({
-                sessionId: result._id.toString(),
-                ipAddress: ipAddress,
-            }).catch(() => { });
+        if (sessionDoc?._id && enableGeoLocation) {
+            await this.enqueueEnrichment(sessionDoc._id.toString(), normalizedIp);
         }
+
+        return sessionDoc?.sessionId || sessionId;
     }
 
     /**
@@ -206,7 +270,7 @@ export class StreamProcessingService {
                 $setOnInsert: {
                     siteId: session.siteId,
                     sessionId: event.sessionId,
-                    ipHash: session.ipAddress,
+                    ipHash: hashIP(session.ipAddress || '0.0.0.0'),
                     userAgent: session.userAgent,
                     createdAt: new Date(),
                 }
@@ -305,6 +369,7 @@ export class StreamProcessingService {
         batch: any,
         intentResult?: { score: number; category: string },
         enableGeoLocation: boolean = true,
+        backfillContext?: { ipAddress?: string; userAgent?: string; metadata?: any },
     ) {
         const session = await this.visitorSessionModel.findOne({ sessionId, siteId });
         if (!session) {
@@ -313,6 +378,41 @@ export class StreamProcessingService {
         }
 
         session.lastActivityAt = new Date();
+
+        // Backfill missing UA / browser / OS / deviceType / fingerprint
+        const ua = backfillContext?.userAgent || batch?.userAgent;
+        if (ua && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+            const uaInfo = parseUserAgent(ua);
+            if (!session.userAgent) session.userAgent = ua;
+            if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
+            if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+            if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
+        }
+        const meta = backfillContext?.metadata || batch?.metadata;
+        if (!session.deviceFingerprint && meta) {
+            session.deviceFingerprint = {
+                renderer: meta.renderer,
+                hardwareConcurrency: meta.hardwareConcurrency,
+                deviceMemory: meta.deviceMemory,
+            };
+        }
+
+        // Backfill missing geo / organization if we now have a public IP
+        const normalizedIp = normalizeIP(backfillContext?.ipAddress);
+        let shouldEnqueueEnrichment = false;
+        if (enableGeoLocation && normalizedIp && !isPrivateOrReservedIP(normalizedIp)) {
+            const missingGeo = !session.geo || (!session.geo.country && typeof session.geo.lat !== 'number');
+            if (missingGeo || !session.organizationName) {
+                if (missingGeo) {
+                    const localGeo = this.lookupLocalGeo(normalizedIp);
+                    if (localGeo) {
+                        session.geo = localGeo;
+                        session.markModified('geo');
+                    }
+                }
+                shouldEnqueueEnrichment = true;
+            }
+        }
 
         // --- Intent Score & Category ---
         if (intentResult) {
@@ -363,15 +463,33 @@ export class StreamProcessingService {
 
         // --- Geolocation GPS Overwrite ---
         if (enableGeoLocation) {
-            if (batch.geolocation && batch.geolocation.lat) {
+            if (
+                batch.geolocation &&
+                typeof batch.geolocation.lat === 'number' &&
+                typeof batch.geolocation.lng === 'number'
+            ) {
                 if (!session.geo) session.geo = {};
                 session.geo.lat = batch.geolocation.lat;
                 session.geo.lng = batch.geolocation.lng;
                 session.geo.accuracy = batch.geolocation.accuracy;
                 session.geo.source = 'gps';
-            } else if (!session.geo || !session.geo.lat) {
-                if (session.geo) session.geo.source = 'ip';
+                session.markModified('geo');
+            } else if (session.geo && typeof session.geo.lat === 'number' && !session.geo.source) {
+                session.geo.source = 'ip';
+                session.markModified('geo');
             }
+        }
+
+        // --- VPN Flag (browser timezone vs IP timezone) ---
+        if (
+            enableGeoLocation &&
+            meta?.timezone &&
+            session.geo?.timezone &&
+            meta.timezone !== session.geo.timezone
+        ) {
+            if (!session.flags) session.flags = {};
+            session.flags.isVPN = true;
+            session.markModified('flags');
         }
 
         // --- UTM Parsing ---
@@ -387,6 +505,10 @@ export class StreamProcessingService {
         }
 
         await session.save();
+
+        if (shouldEnqueueEnrichment && normalizedIp) {
+            await this.enqueueEnrichment(session._id.toString(), normalizedIp);
+        }
 
         // --- Create PageEvents from batch (parity with REST) ---
         const eventsToSave: any[] = [];

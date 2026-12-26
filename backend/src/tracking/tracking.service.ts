@@ -10,8 +10,11 @@ import { SitesService } from '../sites/sites.service';
 import { IntentService, SignalBatch } from '../intent/intent.service';
 import { SubscriptionService } from '../subscription/subscription.service';
 
+import * as geoip from 'geoip-lite';
 import { RawTrackingLog, RawTrackingLogDocument } from '../common/schemas/raw-tracking-log.schema';
 import { parseUserAgent } from '../common/utils/user-agent.util';
+import { normalizeIP, isPrivateOrReservedIP } from '../common/utils/ip.util';
+import { EnrichmentProcessor } from './processors/enrichment.processor';
 
 /**
  * Tracking Service
@@ -22,6 +25,7 @@ import { parseUserAgent } from '../common/utils/user-agent.util';
 @Injectable()
 export class TrackingService {
   private readonly logger = new Logger(TrackingService.name);
+  private readonly sessionDedupWindowMs = 30 * 60 * 1000; // 30 minutes
 
   constructor(
     @InjectModel(VisitorSession.name)
@@ -34,7 +38,61 @@ export class TrackingService {
     private sitesService: SitesService,
     private intentService: IntentService,
     private subscriptionService: SubscriptionService,
+    private enrichmentProcessor: EnrichmentProcessor,
   ) { }
+
+  private lookupLocalGeo(rawIp?: string) {
+    const ip = normalizeIP(rawIp);
+    if (!ip || isPrivateOrReservedIP(ip)) return undefined;
+    const geo = geoip.lookup(ip);
+    if (!geo) return undefined;
+    return {
+      country: geo.country ? String(geo.country).toUpperCase() : undefined,
+      region: geo.region || undefined,
+      city: geo.city || undefined,
+      lat: Array.isArray(geo.ll) ? geo.ll[0] : undefined,
+      lng: Array.isArray(geo.ll) ? geo.ll[1] : undefined,
+      timezone: geo.timezone || undefined,
+      source: 'ip' as const,
+    };
+  }
+
+  private async findRecentMatchingSession(
+    siteId: string,
+    normalizedIp: string,
+    ipHash: string,
+    userAgent?: string,
+  ) {
+    if (!userAgent || isPrivateOrReservedIP(normalizedIp)) return null;
+    const cutoff = new Date(Date.now() - this.sessionDedupWindowMs);
+    return this.visitorSessionModel
+      .findOne({
+        siteId,
+        ipHash,
+        userAgent,
+        isActive: true,
+        lastActivityAt: { $gte: cutoff },
+      })
+      .sort({ lastActivityAt: -1 });
+  }
+
+  private async enqueueEnrichment(sessionObjectId: string, rawIp?: string): Promise<void> {
+    const ip = normalizeIP(rawIp);
+    if (!ip || isPrivateOrReservedIP(ip)) return;
+    try {
+      await this.enrichmentQueue.add({
+        sessionId: sessionObjectId,
+        ipAddress: ip,
+      });
+    } catch (err: any) {
+      this.logger.warn(
+        `Enrichment queue unavailable for session ${sessionObjectId}, running inline fallback: ${err?.message || err}`,
+      );
+      void this.enrichmentProcessor.enrichSessionById(sessionObjectId, ip).catch((fallbackErr) => {
+        this.logger.error(`Inline enrichment fallback failed for ${sessionObjectId}: ${fallbackErr?.message || fallbackErr}`);
+      });
+    }
+  }
 
   /**
    * Process a batch of signals from the tracker
@@ -94,8 +152,14 @@ export class TrackingService {
       delete effectiveSignals.geolocation;
     }
 
-    // 2. Get or Create Session
+    // 2. Get or Create Session (with same-browser active-session deduplication)
+    const incomingNormalizedIp = normalizeIP(data.ipAddress) || '0.0.0.0';
+    const incomingIpHash = hashIP(incomingNormalizedIp);
     let session = await this.visitorSessionModel.findOne({ sessionId: data.sessionId, siteId });
+    if (!session) {
+      session = await this.findRecentMatchingSession(siteId, incomingNormalizedIp, incomingIpHash, data.userAgent);
+    }
+    const effectiveSessionId = session ? session.sessionId : data.sessionId;
 
     // Validate Timezone (Proxy Detection)
     // If browser timezone (metadata) differs from IP timezone (geo), it's likely a VPN/Proxy.
@@ -140,8 +204,10 @@ export class TrackingService {
 
       await this.subscriptionService.incrementUsage(site.userId.toString(), 'sessionsTracked');
 
-      const ipHash = hashIP(data.ipAddress || '0.0.0.0');
+      const normalizedIp = normalizeIP(data.ipAddress) || '0.0.0.0';
+      const ipHash = hashIP(normalizedIp);
       const uaInfo = parseUserAgent(data.userAgent || '');
+      const initialGeo = enableGeoLocation ? this.lookupLocalGeo(normalizedIp) : undefined;
 
       session = await this.visitorSessionModel.create({
         sessionId: data.sessionId,
@@ -151,6 +217,7 @@ export class TrackingService {
         deviceType: uaInfo.deviceType,
         browser: uaInfo.browser,
         os: uaInfo.os,
+        geo: initialGeo,
         deviceFingerprint: data.metadata ? {
           renderer: data.metadata.renderer,
           hardwareConcurrency: data.metadata.hardwareConcurrency,
@@ -167,24 +234,52 @@ export class TrackingService {
 
       // Queue enrichment job only if geo-location enrichment is enabled
       if (enableGeoLocation) {
-        await this.enrichmentQueue.add({
-          sessionId: session._id.toString(),
-          ipAddress: data.ipAddress,
-        });
+        await this.enqueueEnrichment(session._id.toString(), normalizedIp);
+      }
+    } else {
+      // Backfill missing UA / browser / OS / deviceType for existing sessions
+      if (data.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+        const uaInfo = parseUserAgent(data.userAgent);
+        if (!session.userAgent) session.userAgent = data.userAgent;
+        if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
+        if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+        if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
+      }
+
+      // Backfill missing geo/organization for existing sessions when we now have a public IP
+      const normalizedIp = normalizeIP(data.ipAddress);
+      if (enableGeoLocation && normalizedIp && !isPrivateOrReservedIP(normalizedIp)) {
+        const missingGeo = !session.geo || (!session.geo.country && typeof session.geo.lat !== 'number');
+        const missingOrg = !session.organizationName;
+        if (missingGeo || missingOrg) {
+          if (missingGeo) {
+            const localGeo = this.lookupLocalGeo(normalizedIp);
+            if (localGeo) {
+              session.geo = localGeo;
+              session.markModified('geo');
+            }
+          }
+          await this.enqueueEnrichment(session._id.toString(), normalizedIp);
+        }
       }
     }
 
     // High-Accuracy Geolocation Overwrite
     if (enableGeoLocation) {
-      if (effectiveSignals.geolocation && effectiveSignals.geolocation.lat) {
+      if (
+        effectiveSignals.geolocation &&
+        typeof effectiveSignals.geolocation.lat === 'number' &&
+        typeof effectiveSignals.geolocation.lng === 'number'
+      ) {
         if (!session.geo) session.geo = {};
         session.geo.lat = effectiveSignals.geolocation.lat;
         session.geo.lng = effectiveSignals.geolocation.lng;
         session.geo.accuracy = effectiveSignals.geolocation.accuracy;
         session.geo.source = 'gps';
-      } else if (!session.geo || !session.geo.lat) {
-        // Ensure source is IP if not overwritten
-        if (session.geo) session.geo.source = 'ip';
+        session.markModified('geo');
+      } else if (session.geo && typeof session.geo.lat === 'number' && !session.geo.source) {
+        session.geo.source = 'ip';
+        session.markModified('geo');
       }
     }
 
@@ -192,15 +287,15 @@ export class TrackingService {
     try {
       await this.rawTrackingLogModel.create({
         siteId,
-        sessionId: data.sessionId,
+        sessionId: effectiveSessionId,
         url: effectiveSignals.url || '',
         timestamp: new Date(),
         raw_signals: effectiveSignals,
-        ipHash: hashIP(data.ipAddress || '0.0.0.0'),
+        ipHash: incomingIpHash,
         userAgent: data.userAgent
       });
     } catch (e) {
-      this.logger.error(`Failed to log raw signals for session ${data.sessionId}`, e);
+      this.logger.error(`Failed to log raw signals for session ${effectiveSessionId}`, e);
     }
 
     // 3. Calculate Score & AI Analysis
@@ -279,7 +374,7 @@ export class TrackingService {
           continue;
         }
         eventsToSave.push({
-          sessionId: data.sessionId,
+          sessionId: effectiveSessionId,
           siteId,
           pageUrl: effectiveSignals.url || '',
           eventType: evt.type,
@@ -294,7 +389,7 @@ export class TrackingService {
       for (const [selector, interaction] of Object.entries(effectiveSignals.interactions)) {
         if (interaction.clicks > 0) {
           eventsToSave.push({
-            sessionId: data.sessionId,
+            sessionId: effectiveSessionId,
             siteId,
             pageUrl: effectiveSignals.url || '',
             eventType: 'click', // Standardized click event
@@ -312,12 +407,13 @@ export class TrackingService {
       try {
         await this.pageEventModel.insertMany(eventsToSave);
       } catch (e) {
-        this.logger.error(`Failed to save page events for session ${data.sessionId}`, e);
+        this.logger.error(`Failed to save page events for session ${effectiveSessionId}`, e);
       }
     }
 
     // 5. Return Action & AI Payload
     return {
+      sessionId: effectiveSessionId,
       intent_category: intentResult.category,
       current_score: intentResult.score,
       suggested_action: intentResult.suggestedAction,
@@ -356,7 +452,8 @@ export class TrackingService {
     const enableGeoLocation = site.settings?.enableGeoLocation !== false;
     const enableBehaviorTracking = site.settings?.enableBehaviorTracking !== false;
 
-    const ipHash = hashIP(event.ipAddress);
+    const normalizedIp = normalizeIP(event.ipAddress) || '0.0.0.0';
+    const ipHash = hashIP(normalizedIp);
     const uaInfo = parseUserAgent(event.userAgent || '');
     let sessionId = event.sessionId;
     if (!sessionId || event.eventType === 'session_start') {
@@ -364,6 +461,12 @@ export class TrackingService {
     }
 
     let session = await this.visitorSessionModel.findOne({ sessionId, siteId });
+    if (!session && event.eventType !== 'session_end') {
+      session = await this.findRecentMatchingSession(siteId, normalizedIp, ipHash, event.userAgent);
+      if (session) {
+        sessionId = session.sessionId;
+      }
+    }
 
     if (!session) {
       // Feature Limit Check
@@ -376,6 +479,8 @@ export class TrackingService {
 
       await this.subscriptionService.incrementUsage(site.userId.toString(), 'sessionsTracked');
 
+      const initialGeo = enableGeoLocation ? this.lookupLocalGeo(normalizedIp) : undefined;
+
       session = await this.visitorSessionModel.create({
         sessionId,
         siteId,
@@ -384,6 +489,7 @@ export class TrackingService {
         deviceType: uaInfo.deviceType,
         browser: uaInfo.browser,
         os: uaInfo.os,
+        geo: initialGeo,
         deviceFingerprint: event.metadata ? {
           renderer: event.metadata.renderer,
           hardwareConcurrency: event.metadata.hardwareConcurrency,
@@ -396,13 +502,29 @@ export class TrackingService {
         lastActivityAt: new Date(),
       });
       if (enableGeoLocation) {
-        await this.enrichmentQueue.add({
-          sessionId: session._id.toString(),
-          ipAddress: event.ipAddress,
-        });
+        await this.enqueueEnrichment(session._id.toString(), normalizedIp);
       }
     } else {
       session.lastActivityAt = new Date();
+      if (event.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+        if (!session.userAgent) session.userAgent = event.userAgent;
+        if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
+        if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+        if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
+      }
+      if (enableGeoLocation && !isPrivateOrReservedIP(normalizedIp)) {
+        const missingGeo = !session.geo || (!session.geo.country && typeof session.geo.lat !== 'number');
+        if (missingGeo || !session.organizationName) {
+          if (missingGeo) {
+            const localGeo = this.lookupLocalGeo(normalizedIp);
+            if (localGeo) {
+              session.geo = localGeo;
+              session.markModified('geo');
+            }
+          }
+          await this.enqueueEnrichment(session._id.toString(), normalizedIp);
+        }
+      }
       if (event.eventType === 'session_end') {
         session.endedAt = new Date();
         session.isActive = false;
