@@ -557,7 +557,7 @@ export class TrackingService {
     return { sessionId };
   }
 
-  async getLiveSessions(siteId: string, limit: number = 100): Promise<VisitorSession[]> {
+  async getLiveSessions(siteId: string, limit: number = 250): Promise<VisitorSession[]> {
     return this.visitorSessionModel
       .find({ siteId, isActive: true })
       .sort({ lastActivityAt: -1 })

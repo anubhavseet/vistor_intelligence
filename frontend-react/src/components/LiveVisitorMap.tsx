@@ -70,7 +70,7 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
   // Map timeRange string to days float for backend
   const getDaysValue = (range: string) => {
     switch (range) {
-      case '1h': return 0.04;
+      case '1h': return 1 / 24;
       case '24h': return 1;
       case '7d': return 7;
       case '30d': return 30;
@@ -86,6 +86,7 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
 
   const [selectedReferrer, setSelectedReferrer] = useState<string>('All')
   const [selectedDevice, setSelectedDevice] = useState<string>('All')
+  const [hideBots, setHideBots] = useState<boolean>(true)
 
   // Persistent Map Layer Preference
   const [mapLayer, setMapLayer] = useState<'Street' | 'Dark' | 'Satellite'>(() => {
@@ -202,7 +203,11 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
     .filter(Boolean).sort() as string[]
 
   // 2. Apply Filters
+  const botPointsCount = rawHeatmapPoints.filter((pt: any) => (pt.deviceType || '').toLowerCase() === 'bot').length
   const heatmapPoints = rawHeatmapPoints.filter((pt: any) => {
+    // Bot Filter
+    if (hideBots && (pt.deviceType || '').toLowerCase() === 'bot') return false
+
     // Referrer Filter
     if (selectedReferrer !== 'All' && (pt.referrer || 'Direct') !== selectedReferrer) return false
 
@@ -274,6 +279,20 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
                 ))}
               </select>
             </div>
+
+            {/* Hide Bots Toggle */}
+            <button
+              onClick={() => setHideBots(prev => !prev)}
+              className={cn(
+                "px-2.5 py-1.5 rounded-md border shadow-sm text-xs font-medium transition-colors",
+                hideBots
+                  ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30"
+                  : "bg-card hover:bg-muted text-muted-foreground"
+              )}
+              title="Toggle bot/crawler markers on the map"
+            >
+              {hideBots ? `Bots Hidden (${botPointsCount})` : `All (${botPointsCount} bots)`}
+            </button>
 
             {/* Map Layer Toggle */}
             <button
@@ -457,12 +476,12 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
                   <CircleMarker
                     key={i}
                     center={[pt.lat, pt.lng]}
-                    radius={3} // Small, fixed radius for individual points
+                    radius={6}
                     pathOptions={{
-                      color: color,
+                      color: '#ffffff',
                       fillColor: color,
-                      fillOpacity: 0.8,
-                      weight: 0,
+                      fillOpacity: 0.85,
+                      weight: 1.5,
                     }}
                   >
                     <Popup minWidth={300}>
@@ -584,6 +603,11 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
                 </div>
               </div>
             ))}
+            {countryCounts.length === 0 && (
+              <div className="text-center p-8 text-muted-foreground border border-dashed rounded-lg text-sm">
+                No country data available.
+              </div>
+            )}
           </div>
         </div>
       </div>
