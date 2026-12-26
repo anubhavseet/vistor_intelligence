@@ -457,33 +457,41 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
                 </Popup>
               )}
 
-              {heatmapPoints.map((pt: any, i: number) => {
-                // Dynamic coloring based on INTENT
-                let color = '#3b82f6'; // Blue (Bouncer)
-                let label = 'Bouncer';
+              {(() => {
+                // Slightly spread overlapping dots at identical coordinates so every visitor is clickable
+                const coordCounts = new Map<string, number>();
+                return heatmapPoints.map((pt: any, i: number) => {
+                  let color = '#3b82f6'; // Blue (Bouncer)
+                  let label = 'Bouncer';
 
-                // avgIntent comes from backend
-                // Backend rules: < 30 Bouncer, 30-70 Researcher, > 70 Lead
-                if (pt.avgIntent > 70) {
-                  color = '#ef4444'; // Red (Lead)
-                  label = 'Lead';
-                } else if (pt.avgIntent >= 30) {
-                  color = '#f97316'; // Orange (Researcher)
-                  label = 'Researcher';
-                }
+                  if (pt.avgIntent >= 70) {
+                    color = '#ef4444'; // Red (Lead)
+                    label = 'Lead';
+                  } else if (pt.avgIntent >= 30) {
+                    color = '#f59e0b'; // Amber (Researcher)
+                    label = 'Researcher';
+                  }
 
-                return (
-                  <CircleMarker
-                    key={i}
-                    center={[pt.lat, pt.lng]}
-                    radius={6}
-                    pathOptions={{
-                      color: '#ffffff',
-                      fillColor: color,
-                      fillOpacity: 0.85,
-                      weight: 1.5,
-                    }}
-                  >
+                  const key = `${Number(pt.lat).toFixed(3)},${Number(pt.lng).toFixed(3)}`;
+                  const dupIndex = coordCounts.get(key) || 0;
+                  coordCounts.set(key, dupIndex + 1);
+                  const angle = dupIndex * 2.39996; // Golden angle for even spiral spread
+                  const spreadRadius = dupIndex === 0 ? 0 : Math.min(0.015 * Math.sqrt(dupIndex), 0.15);
+                  const lat = pt.lat + spreadRadius * Math.sin(angle);
+                  const lng = pt.lng + spreadRadius * Math.cos(angle);
+
+                  return (
+                    <CircleMarker
+                      key={i}
+                      center={[lat, lng]}
+                      radius={9}
+                      pathOptions={{
+                        color: '#ffffff',
+                        fillColor: color,
+                        fillOpacity: 0.92,
+                        weight: 2.5,
+                      }}
+                    >
                     <Popup minWidth={300}>
                       <div className="text-black p-1">
                         <Tabs defaultValue="profile" className="w-full">
@@ -535,8 +543,9 @@ export default function LiveVisitorMap({ siteId }: LiveVisitorMapProps) {
                       </div>
                     </Popup>
                   </CircleMarker>
-                )
-              })}
+                );
+              });
+              })()}
             </MapContainer>
           )}
         </div>

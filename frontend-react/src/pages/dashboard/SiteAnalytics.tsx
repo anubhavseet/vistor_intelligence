@@ -370,16 +370,20 @@ export default function SiteAnalyticsPage() {
                                     <CircleMarker
                                         key={i}
                                         center={[pt.lat, pt.lng]}
-                                        radius={Math.min(pt.weight * 2, 20)}
+                                        radius={Math.min(Math.max(pt.weight * 4, 7), 18)}
                                         pathOptions={{
-                                            color: '#8b5cf6',
+                                            color: '#ffffff',
                                             fillColor: '#8b5cf6',
-                                            fillOpacity: 0.6,
-                                            weight: 0
+                                            fillOpacity: 0.88,
+                                            weight: 2
                                         }}
                                     >
                                         <Popup>
-                                            Visitors: {pt.weight}
+                                            <div className="text-black text-xs">
+                                                <div className="font-semibold">{pt.city || 'Unknown'}, {pt.country || 'Unknown'}</div>
+                                                <div>{pt.org || 'Anonymous Org'}</div>
+                                                <div>Intent: {Math.round(pt.avgIntent || 0)}</div>
+                                            </div>
                                         </Popup>
                                     </CircleMarker>
                                 ))}
