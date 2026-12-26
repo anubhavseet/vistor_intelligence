@@ -185,6 +185,8 @@
             });
         };
 
+        const isReady = () => Boolean(ws && ws.readyState === WebSocket.OPEN && acknowledged);
+
         const close = () => {
             stopped = true;
             clearTimeout(reconnectTimer);
@@ -194,8 +196,21 @@
             }
         };
 
+        // Stop reconnect spam if the host page's CSP explicitly blocks wss://
+        const onCspViolation = (e) => {
+            if (e && e.effectiveDirective && e.effectiveDirective.indexOf('connect-src') !== -1 &&
+                e.blockedURI && (e.blockedURI.indexOf('ws://') === 0 || e.blockedURI.indexOf('wss://') === 0) &&
+                url.indexOf(e.blockedURI) === 0) {
+                console.warn('[Tracker] WebSocket blocked by host CSP; falling back to HTTP GraphQL.');
+                stopped = true;
+                clearTimeout(reconnectTimer);
+                document.removeEventListener('securitypolicyviolation', onCspViolation);
+            }
+        };
+        try { document.addEventListener('securitypolicyviolation', onCspViolation); } catch (e) { }
+
         connect();
-        return { subscribe, execute, send, close };
+        return { subscribe, execute, send, close, isReady };
     };
 
     // --- Main Tracker Class ---
@@ -215,6 +230,11 @@
             }
 
             this.wsUrl = wsUrl;
+            let httpUrl = this.apiUrl;
+            if (!httpUrl.endsWith('/graphql')) {
+                httpUrl = httpUrl.endsWith('/') ? httpUrl + 'graphql' : httpUrl + '/graphql';
+            }
+            this.httpUrl = httpUrl;
             this._sessionKey = 'vi_session_id_' + this.siteId;
             this._userKey = 'vi_user_id_' + this.siteId;
             this.sessionId =
@@ -1190,6 +1210,36 @@
             }
         }
 
+        async _executeViaHttp(query, variables) {
+            const response = await fetch(this.httpUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                },
+                body: JSON.stringify({ query, variables })
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status} executing GraphQL operation`);
+            }
+            const json = await response.json();
+            if (json.errors && json.errors.length > 0) {
+                throw json.errors;
+            }
+            return json.data;
+        }
+
+        async _executeGraphQL(query, variables) {
+            if (this.client && typeof this.client.isReady === 'function' && this.client.isReady()) {
+                try {
+                    return await this.client.execute(query, variables);
+                } catch (wsErr) {
+                    console.warn('[Tracker] WebSocket execution failed, falling back to HTTP:', wsErr?.message || wsErr);
+                }
+            }
+            return this._executeViaHttp(query, variables);
+        }
+
         async sendEventToBackend(event) {
             const mutation = `
                 mutation TrackEvent($input: TrackingEventInput!) {
@@ -1201,7 +1251,7 @@
                     }
                 }
             `;
-            const result = await this.client.execute(mutation, { input: event });
+            const result = await this._executeGraphQL(mutation, { input: event });
             if (result && result.trackEvent && result.trackEvent.sessionId) {
                 this._syncSessionIdFromServer(result.trackEvent.sessionId);
             }
@@ -2516,8 +2566,8 @@
                 }
             };
 
-            // Use the existing WebSocket client instead of REST fetch
-            const result = await this.client.execute(query, variables);
+            // Use WebSocket when connected, automatically falling back to HTTP POST
+            const result = await this._executeGraphQL(query, variables);
             if (!result || !result.chatMessage) throw new Error('No chat response received');
             return result.chatMessage;
         }
