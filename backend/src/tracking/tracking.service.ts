@@ -57,22 +57,46 @@ export class TrackingService {
     };
   }
 
+  private resolveBrowserName(uaBrowser: string, metadata?: any): string {
+    if (metadata?.browser && typeof metadata.browser === 'string' && metadata.browser.trim()) {
+      return metadata.browser.trim();
+    }
+    if (metadata?.renderer === 'Brave') {
+      return 'Brave';
+    }
+    return uaBrowser;
+  }
+
   private async findRecentMatchingSession(
     siteId: string,
     normalizedIp: string,
     ipHash: string,
     userAgent?: string,
+    resolvedBrowser?: string,
+    metadata?: any,
   ) {
+    // If the browser can persist localStorage/cookies and explicitly started a new session,
+    // do NOT merge it into another browser/profile (e.g. Chrome vs Brave on the same machine).
+    if (metadata?.storagePersistent === true && metadata?.isNewBrowserSession === true) {
+      return null;
+    }
     if (!userAgent || isPrivateOrReservedIP(normalizedIp)) return null;
     const cutoff = new Date(Date.now() - this.sessionDedupWindowMs);
+    const query: any = {
+      siteId,
+      ipHash,
+      userAgent,
+      isActive: true,
+      lastActivityAt: { $gte: cutoff },
+    };
+    if (resolvedBrowser && resolvedBrowser !== 'Unknown') {
+      query.browser = resolvedBrowser;
+    }
+    if (metadata?.renderer && metadata.renderer !== 'unknown') {
+      query['deviceFingerprint.renderer'] = metadata.renderer;
+    }
     return this.visitorSessionModel
-      .findOne({
-        siteId,
-        ipHash,
-        userAgent,
-        isActive: true,
-        lastActivityAt: { $gte: cutoff },
-      })
+      .findOne(query)
       .sort({ lastActivityAt: -1 });
   }
 
@@ -155,9 +179,18 @@ export class TrackingService {
     // 2. Get or Create Session (with same-browser active-session deduplication)
     const incomingNormalizedIp = normalizeIP(data.ipAddress) || '0.0.0.0';
     const incomingIpHash = hashIP(incomingNormalizedIp);
+    const incomingUaInfo = parseUserAgent(data.userAgent || '');
+    const incomingBrowser = this.resolveBrowserName(incomingUaInfo.browser, data.metadata);
     let session = await this.visitorSessionModel.findOne({ sessionId: data.sessionId, siteId });
     if (!session) {
-      session = await this.findRecentMatchingSession(siteId, incomingNormalizedIp, incomingIpHash, data.userAgent);
+      session = await this.findRecentMatchingSession(
+        siteId,
+        incomingNormalizedIp,
+        incomingIpHash,
+        data.userAgent,
+        incomingBrowser,
+        data.metadata,
+      );
     }
     const effectiveSessionId = session ? session.sessionId : data.sessionId;
 
@@ -215,7 +248,7 @@ export class TrackingService {
         ipHash,
         userAgent: data.userAgent,
         deviceType: uaInfo.deviceType,
-        browser: uaInfo.browser,
+        browser: incomingBrowser,
         os: uaInfo.os,
         geo: initialGeo,
         deviceFingerprint: data.metadata ? {
@@ -237,12 +270,14 @@ export class TrackingService {
         await this.enqueueEnrichment(session._id.toString(), normalizedIp);
       }
     } else {
-      // Backfill missing UA / browser / OS / deviceType for existing sessions
-      if (data.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+      // Backfill missing UA / browser / OS / deviceType (and correct Brave reported as Chrome)
+      if (data.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown' || (incomingBrowser === 'Brave' && session.browser === 'Chrome'))) {
         const uaInfo = parseUserAgent(data.userAgent);
         if (!session.userAgent) session.userAgent = data.userAgent;
         if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
-        if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+        if (!session.browser || session.browser === 'Unknown' || (incomingBrowser === 'Brave' && session.browser === 'Chrome')) {
+          session.browser = incomingBrowser;
+        }
         if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
       }
 
@@ -455,6 +490,7 @@ export class TrackingService {
     const normalizedIp = normalizeIP(event.ipAddress) || '0.0.0.0';
     const ipHash = hashIP(normalizedIp);
     const uaInfo = parseUserAgent(event.userAgent || '');
+    const resolvedBrowser = this.resolveBrowserName(uaInfo.browser, event.metadata);
     let sessionId = event.sessionId;
     if (!sessionId || event.eventType === 'session_start') {
       sessionId = generateSessionId();
@@ -462,7 +498,14 @@ export class TrackingService {
 
     let session = await this.visitorSessionModel.findOne({ sessionId, siteId });
     if (!session && event.eventType !== 'session_end') {
-      session = await this.findRecentMatchingSession(siteId, normalizedIp, ipHash, event.userAgent);
+      session = await this.findRecentMatchingSession(
+        siteId,
+        normalizedIp,
+        ipHash,
+        event.userAgent,
+        resolvedBrowser,
+        event.metadata,
+      );
       if (session) {
         sessionId = session.sessionId;
       }
@@ -487,7 +530,7 @@ export class TrackingService {
         ipHash,
         userAgent: event.userAgent,
         deviceType: uaInfo.deviceType,
-        browser: uaInfo.browser,
+        browser: resolvedBrowser,
         os: uaInfo.os,
         geo: initialGeo,
         deviceFingerprint: event.metadata ? {
@@ -506,10 +549,12 @@ export class TrackingService {
       }
     } else {
       session.lastActivityAt = new Date();
-      if (event.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+      if (event.userAgent && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown' || (resolvedBrowser === 'Brave' && session.browser === 'Chrome'))) {
         if (!session.userAgent) session.userAgent = event.userAgent;
         if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
-        if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+        if (!session.browser || session.browser === 'Unknown' || (resolvedBrowser === 'Brave' && session.browser === 'Chrome')) {
+          session.browser = resolvedBrowser;
+        }
         if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
       }
       if (enableGeoLocation && !isPrivateOrReservedIP(normalizedIp)) {

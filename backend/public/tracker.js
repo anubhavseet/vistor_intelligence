@@ -237,12 +237,16 @@
             this.httpUrl = httpUrl;
             this._sessionKey = 'vi_session_id_' + this.siteId;
             this._userKey = 'vi_user_id_' + this.siteId;
-            this.sessionId =
+            const existingSessionId =
                 this.getStorage(this._sessionKey) ||
                 this.getCookie(this._sessionKey) ||
                 this.getStorage('vi_session_id') ||
-                this.getCookie('vi_session_id') ||
-                this.generateSessionId();
+                this.getCookie('vi_session_id');
+            this._isNewBrowserSession = !existingSessionId;
+            this._storagePersistent = this._canPersistStorage();
+            this._detectedBrowser = this._detectBrowserBrand();
+            this._refreshBraveDetection();
+            this.sessionId = existingSessionId || this.generateSessionId();
             this.userId =
                 this.getStorage(this._userKey) ||
                 this.getCookie(this._userKey) ||
@@ -514,7 +518,69 @@
             }
         }
 
+        _canPersistStorage() {
+            try {
+                const testKey = '__vi_test__';
+                localStorage.setItem(testKey, '1');
+                const ok = localStorage.getItem(testKey) === '1';
+                localStorage.removeItem(testKey);
+                if (ok) return true;
+            } catch (e) { }
+            try {
+                document.cookie = '__vi_test__=1; path=/; SameSite=Lax';
+                const ok = document.cookie.indexOf('__vi_test__=1') !== -1;
+                document.cookie = '__vi_test__=; path=/; max-age=0; SameSite=Lax';
+                return ok;
+            } catch (e) { }
+            return false;
+        }
+
+        _detectBrowserBrand() {
+            try {
+                // Check navigator.userAgentData brands (distinguishes Brave/Edge/Opera/Vivaldi from Chrome)
+                const brands = navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
+                    ? navigator.userAgentData.brands.map(b => String(b.brand || '').toLowerCase())
+                    : [];
+                if (brands.some(b => b.includes('brave'))) return 'Brave';
+                if (brands.some(b => b.includes('edge'))) return 'Edge';
+                if (brands.some(b => b.includes('opera'))) return 'Opera';
+                if (brands.some(b => b.includes('vivaldi'))) return 'Vivaldi';
+                if (brands.some(b => b.includes('samsung'))) return 'Samsung Internet';
+                if (navigator.brave && typeof navigator.brave.isBrave === 'function') return 'Brave';
+                // Brave also masks WebGL renderer as "Brave"
+                const renderer = this._getWebGLRenderer();
+                if (renderer === 'Brave') return 'Brave';
+            } catch (e) { }
+            return null;
+        }
+
+        _refreshBraveDetection() {
+            try {
+                if (navigator.brave && typeof navigator.brave.isBrave === 'function') {
+                    navigator.brave.isBrave().then((isBrave) => {
+                        if (isBrave) this._detectedBrowser = 'Brave';
+                    }).catch(() => { });
+                }
+            } catch (e) { }
+        }
+
+        _getWebGLRenderer() {
+            try {
+                const canvas = document.createElement('canvas');
+                const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+                if (gl) {
+                    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+                    return debugInfo ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : 'unknown';
+                }
+                return 'unknown';
+            } catch (e) { return 'unknown'; }
+        }
+
         getMetadata() {
+            const renderer = this._getWebGLRenderer();
+            if (!this._detectedBrowser && renderer === 'Brave') {
+                this._detectedBrowser = 'Brave';
+            }
             return {
                 screen: {
                     width: window.screen.width,
@@ -528,17 +594,10 @@
                 connection: navigator.connection ? navigator.connection.effectiveType : 'unknown',
                 hardwareConcurrency: navigator.hardwareConcurrency || 'unknown',
                 deviceMemory: navigator.deviceMemory || 'unknown',
-                renderer: (function () {
-                    try {
-                        const canvas = document.createElement('canvas');
-                        const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-                        if (gl) {
-                            const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
-                            return debugInfo ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : 'unknown';
-                        }
-                        return 'unknown';
-                    } catch (e) { return 'unknown'; }
-                })()
+                renderer,
+                browser: this._detectedBrowser || undefined,
+                storagePersistent: this._storagePersistent,
+                isNewBrowserSession: this._isNewBrowserSession,
             };
         }
 
@@ -588,6 +647,7 @@
                             this._syncSessionIdFromServer(canonicalId);
                         }
                     } catch (_) { }
+                    this._isNewBrowserSession = false;
                 }
                 console.log('[Tracker] Session bootstrapped via HTTP');
                 return res.ok;

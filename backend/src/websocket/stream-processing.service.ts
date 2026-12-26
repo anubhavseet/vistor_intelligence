@@ -96,31 +96,49 @@ export class StreamProcessingService {
         const normalizedIp = normalizeIP(ipAddress) || '0.0.0.0';
         const ipHash = hashIP(normalizedIp);
         const uaInfo = parseUserAgent(userAgent || '');
+        const resolvedBrowser =
+            metadata?.browser && typeof metadata.browser === 'string' && metadata.browser.trim()
+                ? metadata.browser.trim()
+                : metadata?.renderer === 'Brave'
+                    ? 'Brave'
+                    : uaInfo.browser;
         const initialGeo = enableGeoLocation ? this.lookupLocalGeo(normalizedIp) : undefined;
 
         // First check exact sessionId match
         let existing = await this.visitorSessionModel.findOne({ sessionId, siteId });
 
-        // If missing, reuse an active recent session for the same browser (siteId + ipHash + userAgent)
-        if (!existing && userAgent && !isPrivateOrReservedIP(normalizedIp)) {
+        // If missing, reuse an active recent session ONLY when it looks like the exact same browser
+        // (matching browser brand + WebGL renderer, and not an explicit fresh session from a persistent browser).
+        const isExplicitFreshBrowser =
+            metadata?.storagePersistent === true && metadata?.isNewBrowserSession === true;
+        if (!existing && !isExplicitFreshBrowser && userAgent && !isPrivateOrReservedIP(normalizedIp)) {
             const cutoff = new Date(Date.now() - this.sessionDedupWindowMs);
+            const dedupQuery: any = {
+                siteId,
+                ipHash,
+                userAgent,
+                isActive: true,
+                lastActivityAt: { $gte: cutoff },
+            };
+            if (resolvedBrowser && resolvedBrowser !== 'Unknown') {
+                dedupQuery.browser = resolvedBrowser;
+            }
+            if (metadata?.renderer && metadata.renderer !== 'unknown') {
+                dedupQuery['deviceFingerprint.renderer'] = metadata.renderer;
+            }
             existing = await this.visitorSessionModel
-                .findOne({
-                    siteId,
-                    ipHash,
-                    userAgent,
-                    isActive: true,
-                    lastActivityAt: { $gte: cutoff },
-                })
+                .findOne(dedupQuery)
                 .sort({ lastActivityAt: -1 });
         }
 
         if (existing) {
             existing.lastActivityAt = new Date();
-            if (userAgent && (!existing.userAgent || !existing.browser || existing.browser === 'Unknown' || !existing.os || existing.os === 'Unknown')) {
+            if (userAgent && (!existing.userAgent || !existing.browser || existing.browser === 'Unknown' || !existing.os || existing.os === 'Unknown' || (resolvedBrowser === 'Brave' && existing.browser === 'Chrome'))) {
                 if (!existing.userAgent) existing.userAgent = userAgent;
                 if (!existing.deviceType || existing.deviceType === 'Unknown') existing.deviceType = uaInfo.deviceType;
-                if (!existing.browser || existing.browser === 'Unknown') existing.browser = uaInfo.browser;
+                if (!existing.browser || existing.browser === 'Unknown' || (resolvedBrowser === 'Brave' && existing.browser === 'Chrome')) {
+                    existing.browser = resolvedBrowser;
+                }
                 if (!existing.os || existing.os === 'Unknown') existing.os = uaInfo.os;
             }
             if (enableGeoLocation && !isPrivateOrReservedIP(normalizedIp)) {
@@ -146,7 +164,7 @@ export class StreamProcessingService {
                     ipHash,
                     userAgent,
                     deviceType: uaInfo.deviceType,
-                    browser: uaInfo.browser,
+                    browser: resolvedBrowser,
                     os: uaInfo.os,
                     geo: initialGeo,
                     deviceFingerprint: metadata ? {
@@ -379,16 +397,24 @@ export class StreamProcessingService {
 
         session.lastActivityAt = new Date();
 
-        // Backfill missing UA / browser / OS / deviceType / fingerprint
+        // Backfill missing UA / browser / OS / deviceType / fingerprint (and correct Brave reported as Chrome)
         const ua = backfillContext?.userAgent || batch?.userAgent;
-        if (ua && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown')) {
+        const meta = backfillContext?.metadata || batch?.metadata;
+        if (ua && (!session.userAgent || !session.browser || session.browser === 'Unknown' || !session.os || session.os === 'Unknown' || ((meta?.browser === 'Brave' || meta?.renderer === 'Brave') && session.browser === 'Chrome'))) {
             const uaInfo = parseUserAgent(ua);
+            const resolvedBrowser =
+                meta?.browser && typeof meta.browser === 'string' && meta.browser.trim()
+                    ? meta.browser.trim()
+                    : meta?.renderer === 'Brave'
+                        ? 'Brave'
+                        : uaInfo.browser;
             if (!session.userAgent) session.userAgent = ua;
             if (!session.deviceType || session.deviceType === 'Unknown') session.deviceType = uaInfo.deviceType;
-            if (!session.browser || session.browser === 'Unknown') session.browser = uaInfo.browser;
+            if (!session.browser || session.browser === 'Unknown' || (resolvedBrowser === 'Brave' && session.browser === 'Chrome')) {
+                session.browser = resolvedBrowser;
+            }
             if (!session.os || session.os === 'Unknown') session.os = uaInfo.os;
         }
-        const meta = backfillContext?.metadata || batch?.metadata;
         if (!session.deviceFingerprint && meta) {
             session.deviceFingerprint = {
                 renderer: meta.renderer,
